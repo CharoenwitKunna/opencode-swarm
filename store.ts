@@ -690,6 +690,15 @@ export function blockedStatusInfo(
   return { dependsOn: storedDeps, blockedBy, deadlock }
 }
 
+export function poolPrefixPattern(tokenRaw: unknown): RegExp | null {
+  const token = cleanMemberName(tokenRaw)
+  if (!token.endsWith("-*")) return null
+  const prefix = token.slice(0, -1)
+  if (!prefix) return null
+  const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  return new RegExp(`^${escaped}\\d+$`)
+}
+
 export function mentionTokenMatchesMember(tokenRaw: unknown, memberName: string, member: any): boolean {
   const token = cleanMemberName(tokenRaw)
   if (!token) return false
@@ -697,7 +706,8 @@ export function mentionTokenMatchesMember(tokenRaw: unknown, memberName: string,
   if (token === name) return true
   if (member?.memberId && token === String(member.memberId)) return true
   if (member?.group && token === String(member.group)) return true
-  if (token.endsWith("*") && name.startsWith(token.slice(0, -1))) return true
+  const pattern = poolPrefixPattern(token)
+  if (pattern && pattern.test(name)) return true
   return false
 }
 
@@ -807,14 +817,14 @@ export function resolveMentionTargets(
     }
     for (const [memberName, memberValue] of Object.entries(members)) {
       const member = memberValue as any
-      if (member?.group && String(member.group) === token && isLiveMember(member) && member.status !== "blocked") {
+      if (member?.group && String(member.group) === token && isLiveMember(member)) {
         consider(mentionCandidate(state, memberName, member), true)
       }
     }
-    if (token.endsWith("*")) {
-      const prefix = token.slice(0, -1)
+    const poolPattern = poolPrefixPattern(token)
+    if (poolPattern) {
       for (const [memberName, memberValue] of Object.entries(members)) {
-        if (!memberName.startsWith(prefix)) continue
+        if (!poolPattern.test(memberName)) continue
         const member = memberValue as any
         if (!isLiveMember(member)) continue
         consider(mentionCandidate(state, memberName, member), true)
