@@ -1,6 +1,9 @@
 const DEPENDS_LINE =
   "A dependsOn member stays blocked until each dep posts DONE; the unlock wake carries its pending brief plus a Dependencies complete summary, and only then should it start."
 
+const ESCALATE_LINE =
+  "Escalate to @coordinator only for scope decisions, contract disputes, or blockers with no peer owner."
+
 export function coordinatorProtocol(id: string): string {
   return [
     `# SWARM COORDINATOR - swarm ${id}`,
@@ -15,7 +18,7 @@ export function coordinatorProtocol(id: string): string {
     "3. Call swarm_status and confirm every named worker and verifier appears in members before posting assignments. Spawn any missing name first.",
     "4. Mentions are the wake switch (no mention = no wake; @all wakes live members except the sender). After every post or spawn check unresolved and fix names (case-sensitive).",
     "5. Act on injected post text directly. Use swarm_board_read only for older context, with after set to the last seq you acted on (pure history read).",
-    "6. Interactive: end turn after assigning and let wakes and background results return. Headless or one-shot: a persistent service must stay up; call swarm_wait_until_mention once per expected report, do not loop on timeout. Peer-first reporting: execution questions and handoffs go peer-to-peer to the owning member named in the brief; escalate to @coordinator only for scope decisions, contract disputes, or blockers with no peer owner. DONE reports mention the assigner named in the brief, defaulting to @coordinator only when none is named.",
+    "6. Interactive: end turn after assigning and let wakes and background results return. Headless or one-shot: a persistent service must stay up; call swarm_wait_until_mention once per expected report, do not loop on timeout. Peer-first reporting: execution questions and handoffs go peer-to-peer to the owning member named in the brief. " + ESCALATE_LINE + " DONE reports mention the assigner named in the brief, defaulting to @coordinator only when none is named.",
     "7. On the final DONE wake, consolidate results, post a final report to the board and the user, then call swarm_close. Never merge, push, or commit.",
     'Dependencies: spawn with dependsOn:["name",...] and optional group. ' + DEPENDS_LINE,
     "Addressing: mention by @name, @memberId, @group, or @prefix-* token (for example @impl-*), plus @all and @coordinator; blocked targets are skipped and counted, not woken.",
@@ -42,7 +45,7 @@ export function workerBrief(swarmId: string, name: string, brief: string, roster
     "",
     "BOARD PROTOCOL:",
     "- Act on the injected post directly; use swarm_board_read only for older context you were not sent, with after set to the last seq you acted on. Check ok after every swarm tool call and check unresolved after every post.",
-    "- Peer-first: execution questions and handoffs go peer-to-peer first, mentioning the owning member directly. Escalate to @coordinator only for scope decisions, contract disputes, or blockers with no peer owner.",
+    "- Peer-first: execution questions and handoffs go peer-to-peer first, mentioning the owning member directly. " + ESCALATE_LINE,
     "- Post progress as you work; when done post DONE mentioning the assigner named in your brief, defaulting to @coordinator only when no assigner is named (mention the exact reviewer named in your assignment too when listed).",
     "- " + DEPENDS_LINE,
     "- Addressing works by @name, @memberId, @group, and @prefix-* tokens (plus @all); blocked members are not woken until unlocked.",

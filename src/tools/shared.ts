@@ -46,6 +46,34 @@ export function errFrom(e: unknown, prefix = ""): { content: string } {
   return errResult(errorCodeFor(message), message)
 }
 
+/**
+ * Permission-plus-envelope wrapper for tool handlers: asserts the given
+ * action/resources, then runs fn and wraps its payload with okResult.
+ * An assert denial maps to code "unauthorized" (same as the hand-written
+ * assert blocks in the tool files). Any other thrown error maps through
+ * errorCodeFor. Returns the same { content } envelope object okResult and
+ * errResult produce, so tool execute handlers can return it directly.
+ */
+export async function withPermission(
+  ctx: any,
+  context: any,
+  action: string,
+  resources: string[] | undefined,
+  fn: () => Promise<any> | any,
+): Promise<{ content: string }> {
+  try {
+    await assertPermission(ctx, context, action, resources)
+  } catch (e) {
+    return errResult("unauthorized", msg(e))
+  }
+  try {
+    return okResult(await fn())
+  } catch (e) {
+    const message = msg(e)
+    return errResult(errorCodeFor(message), message)
+  }
+}
+
 export async function assertPermission(
   ctx: any,
   c: any,

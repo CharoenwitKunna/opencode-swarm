@@ -3,12 +3,16 @@
  * retry, closing-swarm finalize, and pending timeouts.
  */
 
-import { config, exportSnapshot, finalizeClose, isLiveMember, readState, scanAll, timeMsOf, withQueue, writeState } from "./store.ts"
-import { dispatchWake } from "./wake.ts"
+import { config, exportSnapshot, finalizeClose, isLiveMember, readState, scanAll, timeMsOf, withQueue, withState, writeState } from "./store.ts"
+import { dispatchWake, wakeMemberByName } from "./wake.ts"
 
 const WATCHDOG_MS = 15000
 const WAKE_MAX_ATTEMPTS = 5
 let sweepInFlight = false
+// Thrown inside a withState fn to abort its always-write when a sweep made
+// no change (for example a swarm that is not closing). The caller catch
+// identity-checks it and leaves any already-flagged outcome intact.
+const SKIP_STATE_WRITE = new Error("watchdog: no state change to write")
 
 function pendingEntryMatches(entry: any, snapshot: any): boolean {
   if (!entry || !snapshot) return false
@@ -21,8 +25,9 @@ function pendingEntryMatches(entry: any, snapshot: any): boolean {
 }
 
 // Retry every pending wake once per sweep. Dispatch happens outside the
-// queue (dispatchWake takes the queue itself for its writes); only the
-// entry update runs inside withQueue. Delivered or coalesced entries are
+// queue (dispatchWake takes the queue itself for its writes); the snapshot
+// read stays a pure read on withQueue+readState, and only the entry
+// update runs inside withState. Delivered or coalesced entries are
 // removed. Failures increment attempts; at WAKE_MAX_ATTEMPTS the entry is
 // dropped and state.wakeFailures is incremented.
 async function processPendingWakes(ctx: any, id: string): Promise<void> {
@@ -56,8 +61,7 @@ async function processPendingWakes(ctx: any, id: string): Promise<void> {
       result = { delivered: false }
     }
     const delivered = !!result?.delivered
-    await withQueue(id, async () => {
-      const fresh = await readState(ctx, id)
+    await withState(ctx, id, (fresh: any) => {
       if (!fresh || !Array.isArray(fresh.pendingWakes)) return
       const index = fresh.pendingWakes.findIndex((e: any) => pendingEntryMatches(e, entry))
       if (index < 0) return
@@ -72,29 +76,35 @@ async function processPendingWakes(ctx: any, id: string): Promise<void> {
           fresh.wakeFailures = (Number(fresh.wakeFailures || 0) || 0) + 1
         }
       }
-      await writeState(ctx, id, fresh)
     }).catch(() => {})
   }
 }
 
-// Closing finalize. finalizeClose runs inside withQueue; the snapshot
-// export is best-effort and runs after the queue releases.
+// Closing finalize. finalizeClose runs inside withState; the snapshot
+// export is best-effort and runs after the queue releases. The common
+// not-closing case and the no-change case throw SKIP_STATE_WRITE so the
+// always-write in withState does not rewrite unchanged state every sweep.
 async function finalizeClosing(ctx: any, id: string): Promise<boolean> {
   let finalized = false
   try {
-    finalized = await withQueue(id, async () => {
-      const fresh = await readState(ctx, id)
-      if (!fresh || fresh.status !== "closing") return false
-      if (await finalizeClose(ctx, id, fresh)) return true
+    await withState(ctx, id, async (state: any) => {
+      if (!state || state.status !== "closing") throw SKIP_STATE_WRITE
+      // finalizeClose writes the flipped state itself; flag and skip the
+      // withState write-back so that single write stays the only one.
+      if (await finalizeClose(ctx, id, state)) {
+        finalized = true
+        throw SKIP_STATE_WRITE
+      }
       try {
         const after = await readState(ctx, id)
-        return !!after && after.status !== "closing"
-      } catch {
-        return false
-      }
+        if (after && after.status !== "closing") finalized = true
+      } catch {}
+      throw SKIP_STATE_WRITE
     })
-  } catch {
-    finalized = false
+  } catch (e) {
+    // SKIP_STATE_WRITE keeps finalized as flagged above for a concurrent
+    // finalize; any other read/finalize failure clears it.
+    if (e !== SKIP_STATE_WRITE) finalized = false
   }
   if (finalized) {
     try {
@@ -161,7 +171,7 @@ async function sweep(ctx: any, stallMs: number): Promise<void> {
           }
         }
         if (mutated) await writeState(ctx, id, fresh)
-        if (toInterrupt.length || target) return { toInterrupt, target }
+        if (toInterrupt.length || target) return { toInterrupt, target, state: fresh }
         return undefined
       }).catch(() => undefined)
       for (const sid of outcome?.toInterrupt ?? []) {
@@ -178,28 +188,30 @@ async function sweep(ctx: any, stallMs: number): Promise<void> {
           `wakeId:${id}/watchdog/${outcome.target.name}/${outcome.target.generation}`
         let nudgeResult: any = undefined
         try {
-          nudgeResult = await dispatchWake(ctx, {
-            swarmId: id,
-            targetName: outcome.target.name,
-            sessionID: outcome.target.sessionID,
-            generation: outcome.target.generation,
-            seq: 0,
-            kind: "watchdog",
-            text: wakeText,
-          })
+          // Monitor resolves by name via wakeMemberByName from the detection
+          // snapshot. Coordinator keeps the dispatchWake snapshot path used
+          // as before (explicit sessionID/generation, fresh recheck inside).
+          nudgeResult =
+            outcome.target.name === "coordinator"
+              ? await dispatchWake(ctx, {
+                  swarmId: id,
+                  targetName: outcome.target.name,
+                  sessionID: outcome.target.sessionID,
+                  generation: outcome.target.generation,
+                  seq: 0,
+                  kind: "watchdog",
+                  text: wakeText,
+                })
+              : await wakeMemberByName(ctx, outcome.state, outcome.target.name, "watchdog", wakeText, 0)
         } catch {
           nudgeResult = { delivered: false }
         }
-        if (!nudgeResult?.delivered) {
-          // Failed wake: leave lastNudgeAt unstamped so the next sweep retries.
-          // dispatchWake has queued the outbox entry for pending-wake retry.
-        } else {
-          await withQueue(id, async () => {
-            const fresh = await readState(ctx, id)
-            if (fresh?.status === "open") {
-              fresh.lastNudgeAt = Date.now()
-              await writeState(ctx, id, fresh)
-            }
+        // Stamp lastNudgeAt only after a successful wake, so a failed nudge
+        // is retried next sweep (dispatchWake queued its outbox entry, and
+        // wakeMemberByName delegates to dispatchWake for the monitor path).
+        if (nudgeResult?.delivered) {
+          await withState(ctx, id, (fresh: any) => {
+            if (fresh?.status === "open") fresh.lastNudgeAt = Date.now()
           }).catch(() => {})
         }
       }

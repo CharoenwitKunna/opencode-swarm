@@ -3,7 +3,7 @@
  * formatting, and hardened dispatch with coalescing and a pending-wake outbox.
  */
 
-import { memberBySession, mentionTokenMatchesMember, readBoard, readState, withQueue, writeState } from "./store.ts"
+import { memberBySession, mentionTokenMatchesMember, readBoard, readState, withState } from "./store.ts"
 
 /**
  * Plain @name tokens, ignoring the @ inside email-like strings.
@@ -248,30 +248,23 @@ async function recordLastWake(
   wakeId: string,
 ): Promise<void> {
   if (!(Number(seq) > 0)) return
-  await withQueue(swarmId, async () => {
-    const fresh = await readState(ctx, swarmId)
-    if (!fresh || typeof fresh !== "object") return
+  await withState(ctx, swarmId, (fresh: any) => {
     if (!fresh.lastWakes || typeof fresh.lastWakes !== "object") fresh.lastWakes = {}
     fresh.lastWakes[sessionID] = { seq, wakeId, at: Date.now() }
-    await writeState(ctx, swarmId, fresh)
   })
 }
 
 async function enqueuePendingWake(ctx: any, swarmId: string, entry: any): Promise<void> {
-  await withQueue(swarmId, async () => {
-    const fresh = await readState(ctx, swarmId)
-    if (!fresh || typeof fresh !== "object") return
+  await withState(ctx, swarmId, (fresh: any) => {
     if (!Array.isArray(fresh.pendingWakes)) fresh.pendingWakes = []
     const existing = entry?.wakeId
       ? fresh.pendingWakes.find((e: any) => e && e.wakeId === entry.wakeId)
       : undefined
     if (existing) {
       existing.lastAttemptAt = entry.lastAttemptAt
-      await writeState(ctx, swarmId, fresh)
       return
     }
     fresh.pendingWakes.push(entry)
-    await writeState(ctx, swarmId, fresh)
   })
 }
 
@@ -491,4 +484,64 @@ export async function dispatchWake(
     await recordLastWake(ctx, swarmId, sessionID, seq, wakeId).catch(() => {})
   }
   return { delivered: true, status: "woken", wakeId }
+}
+
+// Resolve a wake target by name (or memberId) from a state snapshot, then
+// delegate to dispatchWake with that snapshot. Session and generation come
+// from the member record in the snapshot; coordinator names resolve to
+// the coordinator session at generation 0. Blocked skip, lastWakes
+// coalesce, active-waiter suppression, coordinator routing, timeout and
+// the pending-wake outbox all stay inside dispatchWake. A missing state
+// or member resolves to an empty session, which dispatchWake answers
+// with its stale result shape.
+export async function wakeMemberByName(
+  ctx: any,
+  state: any,
+  name: string,
+  kind: string,
+  text: string,
+  seq?: number,
+): Promise<DispatchWakeResult> {
+  const targetName = String(name || "")
+    .trim()
+    .replace(/^@/, "")
+  const swarmId = String(state?.id || "")
+  const hasState = !!state && typeof state === "object"
+  let sessionID = ""
+  let generation: number | undefined = undefined
+  let resolvedName = targetName
+  if (hasState) {
+    if (isCoordinatorName(targetName)) {
+      sessionID = String(state.coordinatorSessionID || "")
+      generation = 0
+    } else {
+      let member: any = state.members?.[targetName]
+      if (!member) {
+        for (const [memberName, memberValue] of Object.entries(state.members ?? {})) {
+          const candidate = memberValue as any
+          if (candidate?.memberId && String(candidate.memberId) === targetName) {
+            member = candidate
+            resolvedName = memberName
+            break
+          }
+        }
+      }
+      if (member) {
+        sessionID = String(member.sessionID || "")
+        generation = Number(member.generation || 0) || 0
+      } else {
+        generation = 0
+      }
+    }
+  }
+  return dispatchWake(ctx, {
+    swarmId,
+    targetName: resolvedName,
+    sessionID,
+    generation,
+    seq: Number(seq || 0) || 0,
+    kind: String(kind || ""),
+    text: String(text || ""),
+    snapshotState: hasState ? state : undefined,
+  })
 }

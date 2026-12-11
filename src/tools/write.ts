@@ -6,9 +6,9 @@
 import { promises as fs } from "node:fs"
 import { join } from "node:path"
 import { workerBrief } from "../protocol.ts"
-import { backfillDoneSeqs, boardMaxOf, buildMemberRecord, clearDoneSeq, config, copySwarmPosts, createDepthForCaller, cursorOf, ensureDoneSeqs, exportSnapshot, findUnlockable, initSwarm, isLiveMember, isRepeatDone, memberBySession, migrateLegacyBoard, mirrorPost, newId, newMemberIdForState, normalizeDependsOn, putPost, readBoard, readState, recordDonePost, redactSessionID, resolveMentionTargets, scanAll, senderName, splitModel, storageRemove, swarmDir, truncateTitle, unsatisfiedDeps, withQueue, writeState } from "../store.ts"
-import { dispatchWake, formatWakeText, parseMentions } from "../wake.ts"
-import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, TOOL_OPTIONS } from "./shared.ts"
+import { backfillDoneSeqs, boardMaxOf, buildMemberRecord, clearDoneSeq, config, copySwarmPosts, createDepthForCaller, cursorOf, ensureDoneSeqs, exportSnapshot, findUnlockable, initSwarm, isLiveMember, isRepeatDone, memberBySession, migrateLegacyBoard, mirrorPost, newId, newMemberIdForState, normalizeDependsOn, putPost, readBoard, readState, recordDonePost, redactSessionID, resolveMentionTargets, scanAll, senderName, splitModel, storageRemove, swarmDir, truncateTitle, unsatisfiedDeps, withQueue, withState, writeState } from "../store.ts"
+import { dispatchWake, formatWakeText, parseMentions, wakeMemberByName } from "../wake.ts"
+import { msg, TOOL_OPTIONS, withPermission } from "./shared.ts"
 
 function rosterOf(state: any): string[] {
   return Object.keys(state?.members ?? {})
@@ -109,27 +109,19 @@ export function registerWriteTools(ctx: any, editor: any): void {
     },
     options: TOOL_OPTIONS,
     async execute(input: any, context: any) {
-      try {
-        await assertPermission(ctx, context, "swarm_create")
-      } catch (e) {
-        return errResult("unauthorized", `swarm.create error: ${msg(e)}`)
-      }
-      try {
+      return withPermission(ctx, context, "swarm_create", undefined, async () => {
         const name = typeof input?.name === "string" ? truncateTitle(input.name) : ""
         const caller = String(context?.sessionID || "")
         const existingStates = await scanAllStates(ctx)
         const depth = createDepthForCaller(existingStates, caller)
         if (depth > 1) {
-          return errResult(
-            "unauthorized",
-            `swarm.create error: depth cap exceeded; caller ${redactSessionID(caller)} would create a swarm at depth ${depth} (max 1).`,
+          throw new Error(
+            `swarm.create error: permission denied; depth cap exceeded; caller ${redactSessionID(caller)} would create a swarm at depth ${depth} (max 1).`,
           )
         }
         const id = await initSwarm(ctx, context?.sessionID, { nameHint: name, title: name, depth })
-        return okResult({ swarmId: id, id, depth, stateDir: swarmDir(ctx, id) })
-      } catch (e) {
-        return errFrom(e, "swarm.create error: ")
-      }
+        return { swarmId: id, id, depth, stateDir: swarmDir(ctx, id) }
+      })
     },
   })
 
@@ -147,16 +139,11 @@ export function registerWriteTools(ctx: any, editor: any): void {
     },
     options: TOOL_OPTIONS,
     async execute(input: any, context: any) {
-      try {
-        await assertPermission(ctx, context, "swarm_rename", [String(input?.swarmId || ""), String(input?.name || "")])
-      } catch (e) {
-        return errResult("unauthorized", `swarm.rename error: ${msg(e)}`)
-      }
-      try {
+      return withPermission(ctx, context, "swarm_rename", [String(input?.swarmId || ""), String(input?.name || "")], async () => {
         const oldId = String(input.swarmId || "")
         const nameRaw = String(input.name || "")
         const callerSessionID = String(context?.sessionID || "")
-        if (!nameRaw.trim()) return errResult("invalid_input", "swarm.rename error: name is required")
+        if (!nameRaw.trim()) throw new Error("swarm.rename error: name is required")
         const title = truncateTitle(nameRaw)
         const outcome = await withQueue(oldId, async () => {
           const state = await readState(ctx, oldId)
@@ -211,11 +198,9 @@ export function registerWriteTools(ctx: any, editor: any): void {
           }
           return { ok: true as const, newId: newIdValue }
         })
-        if (!outcome.ok) return errResult(errorCodeFor(outcome.error), outcome.error)
-        return okResult({ oldId, swarmId: outcome.newId, newId: outcome.newId })
-      } catch (e) {
-        return errFrom(e, "swarm.rename error: ")
-      }
+        if (!outcome.ok) throw new Error(outcome.error)
+        return { oldId, swarmId: outcome.newId, newId: outcome.newId }
+      })
     },
   })
 
@@ -238,15 +223,10 @@ export function registerWriteTools(ctx: any, editor: any): void {
     },
     options: TOOL_OPTIONS,
     async execute(input: any, context: any) {
-      try {
-        await assertPermission(ctx, context, "swarm_spawn", [String(input?.swarmId || ""), String(input?.name || "")])
-      } catch (e) {
-        return errResult("unauthorized", `swarm.spawn error: ${msg(e)}`)
-      }
-      try {
+      return withPermission(ctx, context, "swarm_spawn", [String(input?.swarmId || ""), String(input?.name || "")], async () => {
         const swarmId = String(input.swarmId || "")
         const name = String(input.name || "").trim()
-        if (!name) return errResult("invalid_input", "swarm.spawn error: name is required")
+        if (!name) throw new Error("swarm.spawn error: name is required")
         const brief = String(input.brief || "").slice(0, 20000)
         const requestedAgent =
           typeof input.agent === "string" && input.agent.trim() ? input.agent.trim() : ""
@@ -257,8 +237,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
             : "swarm-worker"
         const agent = requestedAgent || inferredAgent
         if (!["swarm-worker", "swarm-verifier", "swarm-monitor"].includes(agent)) {
-          return errResult(
-            "invalid_input",
+          throw new Error(
             `swarm.spawn error: agent "${agent}" is not allowed; use swarm-worker, swarm-verifier, or swarm-monitor.`,
           )
         }
@@ -270,8 +249,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
             : null
         let validatedDependsOn: string[] = cleanNameList(input.dependsOn)
         // Reserve: persist a pending record inside the queue before creating anything.
-        const reserve = await withQueue(swarmId, async () => {
-          const state = await readState(ctx, swarmId)
+        const reserve = await withState(ctx, swarmId, async (state) => {
           if (callerSessionID !== String(state.coordinatorSessionID || "")) {
             return {
               ok: false as const,
@@ -353,7 +331,6 @@ export function registerWriteTools(ctx: any, editor: any): void {
           record.pendingBrief = String(record.pendingBrief ?? brief)
           record.status = "pending"
           state.members[name] = record
-          await writeState(ctx, swarmId, state)
           return {
             ok: true as const,
             generation,
@@ -364,16 +341,13 @@ export function registerWriteTools(ctx: any, editor: any): void {
             dependsOn: [...validatedDependsOn],
           }
         })
-        if (!reserve.ok)
-          return errResult((reserve as any).code || errorCodeFor(reserve.error), reserve.error)
+        if (!reserve.ok) throw new Error(reserve.error)
         const markFailed = async (errText: string) => {
-          await withQueue(swarmId, async () => {
-            const fresh = await readState(ctx, swarmId)
+          await withState(ctx, swarmId, async (fresh) => {
             const member = fresh.members?.[name]
             if (member && Number(member.generation || 0) === reserve.generation) {
               member.status = "failed"
               member.error = errText
-              await writeState(ctx, swarmId, fresh)
             }
           }).catch(() => {})
         }
@@ -390,18 +364,17 @@ export function registerWriteTools(ctx: any, editor: any): void {
           sessionID = String(created?.id ?? created?.sessionID ?? "")
         } catch (e) {
           await markFailed(msg(e))
-          return errFrom(e, "swarm.spawn error: ")
+          throw new Error(`swarm.spawn error: ${msg(e)}`)
         }
         if (!sessionID) {
           await markFailed("session creation returned no id")
-          return errResult("invalid_input", "swarm.spawn error: session creation returned no id")
+          throw new Error("swarm.spawn error: session creation returned no id")
         }
         // Persist the new sessionID on the pending record before any
         // further work, so a crash before finalize leaves a resumable
         // pending record the watchdog can time out and interrupt.
         try {
-          await withQueue(swarmId, async () => {
-            const fresh = await readState(ctx, swarmId)
+          await withState(ctx, swarmId, async (fresh) => {
             const pendingMember = fresh.members?.[name]
             if (
               pendingMember &&
@@ -410,7 +383,6 @@ export function registerWriteTools(ctx: any, editor: any): void {
               !pendingMember.killed
             ) {
               pendingMember.sessionID = sessionID
-              await writeState(ctx, swarmId, fresh)
             }
           })
         } catch {}
@@ -458,8 +430,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
           }
         }
         // Finalize inside the queue, revalidating swarm state.
-        const finalize = await withQueue(swarmId, async () => {
-          const state = await readState(ctx, swarmId)
+        const finalize = await withState(ctx, swarmId, async (state) => {
           const member = state.members?.[name]
           const generationMatches = !!member && Number(member.generation || 0) === reserve.generation
           const pendingOk = !!member && member.status === "pending" && !member.killed && generationMatches
@@ -479,7 +450,6 @@ export function registerWriteTools(ctx: any, editor: any): void {
               member.sessionID = sessionID
               member.modelApplied = modelApplied
               member.modelError = modelError
-              await writeState(ctx, swarmId, state)
             }
             return { ok: false as const, reason }
           }
@@ -517,10 +487,10 @@ export function registerWriteTools(ctx: any, editor: any): void {
           member.status = blocked ? "blocked" : "running"
           state.cursors = state.cursors ?? {}
           state.cursors[sessionID] = 0
-          await writeState(ctx, swarmId, state)
           return {
             ok: true as const,
             roster: rosterOf(state),
+            state,
             generation: reserve.generation,
             blocked,
             memberId: member.memberId || null,
@@ -541,7 +511,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
             }
           } catch {}
           const prefix = finalize.reason.startsWith("swarm.spawn error") ? "" : "swarm.spawn error: "
-          return errResult(errorCodeFor(finalize.reason), `${prefix}${finalize.reason}`)
+          throw new Error(`${prefix}${finalize.reason}`)
         }
         // Brief delivery after finalize, in its own try/catch. A delivery
         // failure does not unregister the member.
@@ -554,14 +524,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
           briefDispatch = { status: "blocked", skipped: 0, coalesced: 0, skippedBlocked: 1 }
         } else {
           try {
-            const raw = await dispatchWake(ctx, {
-              swarmId,
-              targetName: name,
-              sessionID,
-              generation: finalize.generation,
-              kind: "brief",
-              text: `${workerBrief(swarmId, name, brief, finalize.roster)} wakeId:${swarmId}/brief/${name}/${finalize.generation}`,
-            })
+            const raw = await wakeMemberByName(ctx, (finalize as any).state, name, "brief", `${workerBrief(swarmId, name, brief, finalize.roster)} wakeId:${swarmId}/brief/${name}/${finalize.generation}`)
             briefDispatch = parseDispatchResult(raw)
           } catch {}
         }
@@ -590,10 +553,8 @@ export function registerWriteTools(ctx: any, editor: any): void {
           detail.detail = "blocked"
           detail.reason = "blocked"
         }
-        return okResult(detail)
-      } catch (e) {
-        return errFrom(e, "swarm.spawn error: ")
-      }
+        return detail
+      })
     },
   })
 
@@ -611,20 +572,15 @@ export function registerWriteTools(ctx: any, editor: any): void {
     },
     options: TOOL_OPTIONS,
     async execute(input: any, context: any) {
-      try {
-        await assertPermission(ctx, context, "swarm_rebrief", [String(input?.swarmId || ""), String(input?.name || "")])
-      } catch (e) {
-        return errResult("unauthorized", `swarm.rebrief error: ${msg(e)}`)
-      }
-      try {
+      return withPermission(ctx, context, "swarm_rebrief", [String(input?.swarmId || ""), String(input?.name || "")], async () => {
         const swarmId = String(input.swarmId || "")
         const name = String(input.name || "").trim()
-        if (!name) return errResult("invalid_input", "swarm.rebrief error: name is required")
+        if (!name) throw new Error("swarm.rebrief error: name is required")
         const state = await readState(ctx, swarmId)
         const member = state.members?.[name]
-        if (!member) return errResult("not_found", `swarm.rebrief error: member ${name} not found in ${swarmId}.`)
+        if (!member) throw new Error(`swarm.rebrief error: member ${name} not found in ${swarmId}.`)
         if (state.status === "closing") {
-          return errResult("not_open", `swarm.rebrief error: swarm ${swarmId} is closing; rebrief is not allowed while closing.`)
+          throw new Error(`swarm.rebrief error: swarm ${swarmId} is closing; rebrief is not allowed while closing.`)
         }
         const sessionID = String(member.sessionID || "")
         const unavailable =
@@ -635,10 +591,10 @@ export function registerWriteTools(ctx: any, editor: any): void {
           member.status === "pending" ||
           member.status === "done"
         if (unavailable) {
-          return okResult({ swarmId, name, sessionID, briefDelivered: false })
+          return { swarmId, name, sessionID, briefDelivered: false }
         }
         if (member.status === "blocked") {
-          return okResult({
+          return {
             swarmId,
             name,
             sessionID,
@@ -646,20 +602,13 @@ export function registerWriteTools(ctx: any, editor: any): void {
             detail: "blocked",
             reason: "blocked",
             blocked: true,
-          })
+          }
         }
         let briefDelivered = true
         let briefError = ""
         let briefDispatch: DispatchResult = { status: "failed", skipped: 0, coalesced: 0 }
         try {
-          const raw = await dispatchWake(ctx, {
-            swarmId,
-            targetName: name,
-            sessionID,
-            generation: Number(member.generation || 0) || 0,
-            kind: "brief",
-            text: `${workerBrief(swarmId, name, String(member.brief || "").slice(0, 20000), rosterOf(state))} wakeId:${swarmId}/brief/${name}/${Number(member.generation || 0) || 0}`,
-          })
+          const raw = await wakeMemberByName(ctx, state, name, "brief", `${workerBrief(swarmId, name, String(member.brief || "").slice(0, 20000), rosterOf(state))} wakeId:${swarmId}/brief/${name}/${Number(member.generation || 0) || 0}`)
           briefDispatch = parseDispatchResult(raw)
         } catch {}
         if (briefDispatch.status === "failed") {
@@ -676,10 +625,8 @@ export function registerWriteTools(ctx: any, editor: any): void {
           detail.reason = "blocked"
           detail.blocked = true
         }
-        return okResult(detail)
-      } catch (e) {
-        return errFrom(e, "swarm.rebrief error: ")
-      }
+        return detail
+      })
     },
   })
 
@@ -699,19 +646,13 @@ export function registerWriteTools(ctx: any, editor: any): void {
     },
     options: TOOL_OPTIONS,
     async execute(input: any, context: any) {
-      try {
-        await assertPermission(ctx, context, "swarm_post", [String(input?.swarmId || "")])
-      } catch (e) {
-        return errResult("unauthorized", `swarm.post error: ${msg(e)}`)
-      }
-      try {
+      return withPermission(ctx, context, "swarm_post", [String(input?.swarmId || "")], async () => {
         const swarmId = String(input.swarmId || "")
         const sender = String(context?.sessionID || "")
         const text = String(input.text ?? "")
         const postId = typeof input.postId === "string" && input.postId ? input.postId : ""
         // Commit inside the queue; mirror and wake dispatch happen after.
-        const committed = await withQueue(swarmId, async () => {
-          const state = await readState(ctx, swarmId)
+        const committed = await withState(ctx, swarmId, async (state) => {
           const closing = state.status === "closing"
           if (state.status !== "open" && !closing) {
             return {
@@ -865,7 +806,6 @@ export function registerWriteTools(ctx: any, editor: any): void {
                 : [],
             })
           }
-          await writeState(ctx, swarmId, state)
           return {
             ok: true as const,
             deduped: false,
@@ -881,7 +821,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
             closing,
           }
         })
-        if (!committed.ok) return errResult((committed as any).code || errorCodeFor(committed.error), committed.error)
+        if (!committed.ok) throw new Error(committed.error)
         const seq = committed.seq
         let mirrorError: string | null = null
         if (!committed.deduped) {
@@ -967,10 +907,8 @@ export function registerWriteTools(ctx: any, editor: any): void {
         if (committed.deduped) result.deduped = true
         if ((committed as any).dedupedDone) result.dedupedDone = true
         if (postId) result.postId = postId
-        return okResult(result)
-      } catch (e) {
-        return errFrom(e, "swarm.post error: ")
-      }
+        return result
+      })
     },
   })
 
@@ -988,17 +926,11 @@ export function registerWriteTools(ctx: any, editor: any): void {
     },
     options: TOOL_OPTIONS,
     async execute(input: any, context: any) {
-      try {
-        await assertPermission(ctx, context, "swarm_kill", [String(input?.swarmId || ""), String(input?.name || "")])
-      } catch (e) {
-        return errResult("unauthorized", `swarm.kill error: ${msg(e)}`)
-      }
-      try {
+      return withPermission(ctx, context, "swarm_kill", [String(input?.swarmId || ""), String(input?.name || "")], async () => {
         const swarmId = String(input.swarmId || "")
         const name = String(input.name || "")
         const caller = String(context?.sessionID || "")
-        const outcome: any = await withQueue(swarmId, async () => {
-          const state = await readState(ctx, swarmId)
+        const outcome: any = await withState(ctx, swarmId, async (state) => {
           if (caller !== String(state.coordinatorSessionID || "")) {
             return {
               ok: false as const,
@@ -1010,13 +942,12 @@ export function registerWriteTools(ctx: any, editor: any): void {
           member.killed = true
           member.status = "killed"
           delete member.cursor
-          await writeState(ctx, swarmId, state)
           return { ok: true as const, sessionID: String(member.sessionID || "") }
         })
         if (!outcome.ok)
-          return outcome.error
-            ? errResult(errorCodeFor(outcome.error), outcome.error)
-            : errResult("not_found", `swarm.kill error: member ${name} not found in ${swarmId}.`)
+          throw new Error(
+            outcome.error ? outcome.error : `swarm.kill error: member ${name} not found in ${swarmId}.`,
+          )
         let interrupted = true
         try {
           if (!outcome.sessionID) throw new Error("member has no session")
@@ -1024,10 +955,8 @@ export function registerWriteTools(ctx: any, editor: any): void {
         } catch {
           interrupted = false
         }
-        return okResult({ swarmId, name, sessionID: outcome.sessionID, killed: true, interrupted })
-      } catch (e) {
-        return errFrom(e, "swarm.kill error: ")
-      }
+        return { swarmId, name, sessionID: outcome.sessionID, killed: true, interrupted }
+      })
     },
   })
 
@@ -1042,17 +971,11 @@ export function registerWriteTools(ctx: any, editor: any): void {
     },
     options: TOOL_OPTIONS,
     async execute(input: any, context: any) {
-      try {
-        await assertPermission(ctx, context, "swarm_close", [String(input?.swarmId || "")])
-      } catch (e) {
-        return errResult("unauthorized", `swarm.close error: ${msg(e)}`)
-      }
-      try {
+      return withPermission(ctx, context, "swarm_close", [String(input?.swarmId || "")], async () => {
         const swarmId = String(input.swarmId || "")
         const caller = String(context?.sessionID || "")
         const graceMs = clampGraceMs(input.graceMs)
-        const outcome: any = await withQueue(swarmId, async () => {
-          const state = await readState(ctx, swarmId)
+        const outcome: any = await withState(ctx, swarmId, async (state) => {
           if (caller !== String(state.coordinatorSessionID || "")) {
             return {
               ok: false as const,
@@ -1094,7 +1017,6 @@ export function registerWriteTools(ctx: any, editor: any): void {
             for (const member of Object.values(state.members ?? {}) as any[]) {
               if (member && !member.killed && member.status !== "killed") member.status = "done"
             }
-            await writeState(ctx, swarmId, state)
             return { ok: true as const, status: "done" as const, graceMs, unreadMembers, targets: [] as WakeTarget[] }
           }
           // Pre-flip phase: capture live member targets and the unread
@@ -1111,30 +1033,21 @@ export function registerWriteTools(ctx: any, editor: any): void {
               generation: Number(member.generation || 0) || 0,
             })
           }
-          await writeState(ctx, swarmId, state)
-          return { ok: true as const, status: "preflip" as const, graceMs, unreadMembers, targets }
+          return { ok: true as const, status: "preflip" as const, graceMs, unreadMembers, targets, state }
         })
         if (!outcome?.ok)
-          return outcome?.error
-            ? errResult(errorCodeFor(outcome.error), outcome.error)
-            : errResult("invalid_input", `swarm.close error: could not close ${swarmId}.`)
+          throw new Error(
+            outcome?.error ? outcome.error : `swarm.close error: could not close ${swarmId}.`,
+          )
         if (outcome.status === "preflip") {
           const graceSecs = Math.ceil(Number(outcome.graceMs || 0) / 1000)
           const closingText = `Swarm is closing. Post any final report now; grace ends in ${graceSecs}s.`
           for (const target of outcome.targets as WakeTarget[]) {
             try {
-              await dispatchWake(ctx, {
-                swarmId,
-                targetName: target.name,
-                sessionID: target.sessionID,
-                generation: target.generation ?? 0,
-                kind: "closing",
-                text: closingText,
-              })
+              await wakeMemberByName(ctx, outcome.state, target.name, "closing", closingText)
             } catch {}
           }
-          const flipped: any = await withQueue(swarmId, async () => {
-            const state = await readState(ctx, swarmId)
+          const flipped: any = await withState(ctx, swarmId, async (state) => {
             if (caller !== String(state.coordinatorSessionID || "")) {
               return {
                 ok: false as const,
@@ -1160,20 +1073,19 @@ export function registerWriteTools(ctx: any, editor: any): void {
             state.status = "closing"
             state.closedAt = now
             state.graceUntil = now + graceMs
-            await writeState(ctx, swarmId, state)
             return { ok: true as const, graceUntil: state.graceUntil }
           })
           if (!flipped?.ok)
-            return flipped?.error
-              ? errResult(errorCodeFor(flipped.error), flipped.error)
-              : errResult("invalid_input", `swarm.close error: could not close ${swarmId}.`)
-          return okResult({
+            throw new Error(
+              flipped?.error ? flipped.error : `swarm.close error: could not close ${swarmId}.`,
+            )
+          return {
             swarmId,
             status: "closing",
             graceMs: outcome.graceMs,
             graceUntil: new Date(Number(flipped.graceUntil)).toISOString(),
             unreadMembers: Array.isArray(outcome.unreadMembers) ? outcome.unreadMembers : [],
-          })
+          }
         }
         let reportLine = ""
         try {
@@ -1182,16 +1094,14 @@ export function registerWriteTools(ctx: any, editor: any): void {
         } catch (e) {
           reportLine = `Auto-export failed: ${msg(e)}`
         }
-        return okResult({
+        return {
           swarmId,
           status: "done",
           graceMs: outcome.graceMs,
           unreadMembers: Array.isArray(outcome.unreadMembers) ? outcome.unreadMembers : [],
           report: reportLine,
-        })
-      } catch (e) {
-        return errFrom(e, "swarm.close error: ")
-      }
+        }
+      })
     },
   })
 
@@ -1206,16 +1116,10 @@ export function registerWriteTools(ctx: any, editor: any): void {
     },
     options: TOOL_OPTIONS,
     async execute(input: any, context: any) {
-      try {
-        await assertPermission(ctx, context, "swarm_reopen", [String(input?.swarmId || "")])
-      } catch (e) {
-        return errResult("unauthorized", `swarm.reopen error: ${msg(e)}`)
-      }
-      try {
+      return withPermission(ctx, context, "swarm_reopen", [String(input?.swarmId || "")], async () => {
         const swarmId = String(input.swarmId || "")
         const caller = String(context?.sessionID || "")
-        const outcome: any = await withQueue(swarmId, async () => {
-          const state = await readState(ctx, swarmId)
+        const outcome: any = await withState(ctx, swarmId, async (state) => {
           if (caller !== String(state.coordinatorSessionID || "")) {
             return {
               ok: false as const,
@@ -1238,7 +1142,6 @@ export function registerWriteTools(ctx: any, editor: any): void {
           }
           state.status = "open"
           delete state.graceUntil
-          await writeState(ctx, swarmId, state)
           return {
             ok: true as const,
             status: "open" as const,
@@ -1247,19 +1150,17 @@ export function registerWriteTools(ctx: any, editor: any): void {
           }
         })
         if (!outcome?.ok)
-          return outcome?.error
-            ? errResult(errorCodeFor(outcome.error), outcome.error)
-            : errResult("invalid_input", `swarm.reopen error: could not reopen ${swarmId}.`)
-        return okResult({
+          throw new Error(
+            outcome?.error ? outcome.error : `swarm.reopen error: could not reopen ${swarmId}.`,
+          )
+        return {
           swarmId,
           status: outcome.status,
           graceUntil: null,
           revivedMembers: outcome.revivedMembers,
           members: outcome.members,
-        })
-      } catch (e) {
-        return errFrom(e, "swarm.reopen error: ")
-      }
+        }
+      })
     },
   })
 
@@ -1274,19 +1175,12 @@ export function registerWriteTools(ctx: any, editor: any): void {
     },
     options: TOOL_OPTIONS,
     async execute(input: any, context: any) {
-      try {
-        await assertPermission(ctx, context, "swarm_adopt", [String(input?.swarmId || "")])
-      } catch (e) {
-        return errResult("unauthorized", `swarm.adopt error: ${msg(e)}`)
-      }
-      try {
+      return withPermission(ctx, context, "swarm_adopt", [String(input?.swarmId || "")], async () => {
         const swarmId = String(input.swarmId || "")
         const caller = String(context?.sessionID || "")
-        if (!caller) return errResult("invalid_input", "swarm.adopt error: caller sessionID is required")
-        const summary: any = await withQueue(swarmId, async () => {
-          const state = await readState(ctx, swarmId)
+        if (!caller) throw new Error("swarm.adopt error: caller sessionID is required")
+        const summary: any = await withState(ctx, swarmId, async (state) => {
           state.coordinatorSessionID = caller
-          await writeState(ctx, swarmId, state)
           const board = await readBoard(ctx, swarmId)
           const boardMax = boardMaxOf(board)
           const lastSeq = Number(state.lastSeq || 0)
@@ -1303,11 +1197,8 @@ export function registerWriteTools(ctx: any, editor: any): void {
             coordinatorCursor: cursorOf(state, caller, boardMax),
           }
         })
-        if (summary?.error) return errResult(errorCodeFor(String(summary.error)), String(summary.error))
-        return okResult(summary)
-      } catch (e) {
-        return errFrom(e, "swarm.adopt error: ")
-      }
+        return summary
+      })
     },
   })
 

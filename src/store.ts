@@ -106,6 +106,19 @@ export async function writeState(ctx: any, id: string, state: any): Promise<void
   await ctx.storage.set(`swarm/${id}/state`, state)
 }
 
+// Transaction helper: queue, read, run fn(state), always write state back
+// to the swarmId argument after fn returns normally, return fn result.
+// If fn throws or rejects, nothing is written and the error propagates.
+// Board access inside fn is the caller's explicit readBoard call only.
+export async function withState<T>(ctx: any, swarmId: string, fn: (state: any) => Promise<T> | T): Promise<T> {
+  return withQueue(swarmId, async () => {
+    const state = await readState(ctx, swarmId)
+    const result = await fn(state)
+    await writeState(ctx, swarmId, state)
+    return result
+  })
+}
+
 function postKey(id: string, seq: number): string {
   return `swarm/${id}/post/${String(Math.floor(Number(seq) || 0)).padStart(10, "0")}`
 }
@@ -528,12 +541,24 @@ export function createDepthForCaller(states: any[], callerSessionID: string): nu
   return deepest < 0 ? 0 : deepest + 1
 }
 
-export function senderName(state: any, sessionID: string): string | undefined {
-  if (!sessionID) return undefined
-  if (sessionID === state?.coordinatorSessionID) return "coordinator"
-  const found = memberBySession(state, sessionID)
-  if (!found?.member) return undefined
+// Single caller resolution. Coordinator check first, then member record.
+// A live member is not killed and status is not killed, failed, done,
+// pending or blocked. A non-live member record still returns the record
+// and its memberId with role "none" and name null, so record-based
+// checks (verifier, own post) can use member while sender checks use
+// name or role. No record at all returns null name, memberId and member.
+export function resolveCaller(
+  state: any,
+  sessionID: string,
+): { role: "coordinator" | "member" | "none"; name: string | null; memberId: string | null; member: any } {
+  const sid = String(sessionID || "")
+  if (sid && sid === String(state?.coordinatorSessionID || "")) {
+    return { role: "coordinator", name: "coordinator", memberId: null, member: null }
+  }
+  const found = sid ? memberBySession(state, sid) : undefined
+  if (!found?.member) return { role: "none", name: null, memberId: null, member: null }
   const member = found.member
+  const memberId = member.memberId ? String(member.memberId) : null
   if (
     member.killed ||
     member.status === "killed" ||
@@ -542,9 +567,13 @@ export function senderName(state: any, sessionID: string): string | undefined {
     member.status === "pending" ||
     member.status === "blocked"
   ) {
-    return undefined
+    return { role: "none", name: null, memberId, member }
   }
-  return found.name
+  return { role: "member", name: found.name, memberId, member }
+}
+
+export function senderName(state: any, sessionID: string): string | undefined {
+  return resolveCaller(state, sessionID).name ?? undefined
 }
 
 export function newMemberId(): string {
@@ -1037,6 +1066,64 @@ export function findUnlockable(state: any, board?: any[]): UnlockableMember[] {
     })
   }
   return out
+}
+
+function collectionCount(value: any): number {
+  if (Array.isArray(value)) return value.length
+  if (typeof value === "number" && Number.isFinite(value)) return Math.max(0, Math.floor(value))
+  if (value && typeof value === "object") return Object.keys(value).length
+  return 0
+}
+
+// Status attention reasons for one member, replicating the former inline
+// status logic exactly, in order: deadlock, blockedBy, unread,
+// pendingWakes, wakeFailures, stalled. stallMs comes from config(ctx),
+// now is Date.now(), boardMax is boardMax(state), and blockedBy uses
+// unsatisfiedDeps with no board (doneSeqs map or member status path).
+// The stalled tag is the inline age check: age at or over stallMs, with
+// no lastSeenAt counting as infinite age, regardless of stored status.
+export function attentionReasons(ctx: any, state: any, name: unknown): string[] {
+  const memberName = cleanMemberName(name)
+  const memberObj = (state?.members?.[memberName] ?? {}) as any
+  if (!memberName || !state?.members?.[memberName]) return []
+  const stallMs = config(ctx).stallMs
+  const now = Date.now()
+  const boardMaxValue = boardMax(state)
+  const effectiveCursor = cursorOf(state, String(memberObj.sessionID || ""), boardMaxValue)
+  const lastSeenMs = timeMsOf(memberObj.lastSeenAt)
+  const storedStatus = String(memberObj.status || "")
+  const dependsOn: string[] = Array.isArray(memberObj.dependsOn)
+    ? memberObj.dependsOn.map((d: any) => String(d).trim().replace(/^@/, "")).filter(Boolean)
+    : []
+  const depBlocked = storedStatus === "blocked"
+  const blockedBy: string[] = unsatisfiedDeps(state, undefined, memberName)
+  const deadlock =
+    depBlocked &&
+    dependsOn.some((dep: string) => {
+      let depMember: any = state.members?.[dep]
+      if (!depMember) {
+        for (const candidate of Object.values(state.members ?? {}) as any[]) {
+          if (candidate?.memberId && String(candidate.memberId) === dep) depMember = candidate
+        }
+      }
+      return (
+        !depMember ||
+        !!depMember.killed ||
+        depMember.status === "killed" ||
+        depMember.status === "failed"
+      )
+    })
+  const unreadCount = Math.max(0, boardMaxValue - effectiveCursor)
+  const ageMs: number | null = lastSeenMs ? Math.max(0, now - lastSeenMs) : null
+  const ageForStall = ageMs === null ? Number.POSITIVE_INFINITY : ageMs
+  const reasons: string[] = []
+  if (deadlock) reasons.push("deadlock")
+  if (blockedBy.length > 0) reasons.push("blockedBy")
+  if (unreadCount > 0) reasons.push("unread")
+  if (collectionCount(state.pendingWakes) > 0) reasons.push("pendingWakes")
+  if (collectionCount(state.wakeFailures) > 0) reasons.push("wakeFailures")
+  if (ageForStall >= stallMs) reasons.push("stalled")
+  return reasons
 }
 
 function buildExportMarkdown(state: any, board: any[]): string {
