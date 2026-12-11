@@ -12,6 +12,9 @@ permissions:
   - action: subagent
     resource: "*"
     effect: deny
+  - action: swarm_create
+    resource: "*"
+    effect: deny
   - action: swarm_spawn
     resource: "*"
     effect: deny

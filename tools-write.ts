@@ -6,12 +6,37 @@
 import { promises as fs } from "node:fs"
 import { join } from "node:path"
 import { workerBrief } from "./protocol.ts"
-import { backfillDoneSeqs, boardMaxOf, buildMemberRecord, config, copySwarmPosts, cursorOf, ensureDoneSeqs, exportSnapshot, findUnlockable, initSwarm, isLiveMember, memberBySession, migrateLegacyBoard, mirrorPost, newId, newMemberIdForState, normalizeDependsOn, putPost, readBoard, readState, recordDonePost, redactSessionID, resolveMentionTargets, senderName, splitModel, storageRemove, swarmDir, truncateTitle, unsatisfiedDeps, withQueue, writeState } from "./store.ts"
+import { backfillDoneSeqs, boardMaxOf, buildMemberRecord, clearDoneSeq, config, copySwarmPosts, createDepthForCaller, cursorOf, ensureDoneSeqs, exportSnapshot, findUnlockable, initSwarm, isLiveMember, isRepeatDone, memberBySession, migrateLegacyBoard, mirrorPost, newId, newMemberIdForState, normalizeDependsOn, putPost, readBoard, readState, recordDonePost, redactSessionID, resolveMentionTargets, scanAll, senderName, splitModel, storageRemove, swarmDir, truncateTitle, unsatisfiedDeps, withQueue, writeState } from "./store.ts"
 import { dispatchWake, formatWakeText, parseMentions } from "./wake.ts"
 import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, TOOL_OPTIONS } from "./tools-shared.ts"
 
 function rosterOf(state: any): string[] {
   return Object.keys(state?.members ?? {})
+}
+
+async function scanAllStates(ctx: any): Promise<any[]> {
+  const out: any[] = []
+  const entries = await scanAll(ctx, "swarm/")
+  for (const entry of entries ?? []) {
+    const key = typeof entry?.key === "string" ? entry.key : ""
+    if (!key.endsWith("/state")) continue
+    const parsedId = key.slice("swarm/".length, -"/state".length)
+    let state: any =
+      entry?.value && typeof entry.value === "object" && ("status" in entry.value || "members" in entry.value || "coordinatorSessionID" in entry.value)
+        ? entry.value
+        : entry?.state && typeof entry.state === "object"
+          ? entry.state
+          : null
+    if (!state) {
+      try {
+        state = await readState(ctx, parsedId)
+      } catch {
+        continue
+      }
+    }
+    if (state && typeof state === "object") out.push(state)
+  }
+  return out
 }
 
 function cleanNameList(raw: any): string[] {
@@ -76,7 +101,7 @@ function parseDispatchResult(raw: any): DispatchResult {
 export function registerWriteTools(ctx: any, editor: any): void {
   editor.add({
     name: "create",
-    description: "Initialize a new swarm board and return its id. Optional name sets the title and slug.",
+    description: "Initialize a new swarm board and return its id. Optional name sets the title and slug. Depth cap: a caller who coordinates or is a live member of an existing swarm creates one level deeper; depth above 1 is rejected.",
     input: {
       type: "object",
       properties: { name: { type: "string" } },
@@ -91,8 +116,17 @@ export function registerWriteTools(ctx: any, editor: any): void {
       }
       try {
         const name = typeof input?.name === "string" ? truncateTitle(input.name) : ""
-        const id = await initSwarm(ctx, context?.sessionID, { nameHint: name, title: name })
-        return okResult({ swarmId: id, id, stateDir: swarmDir(ctx, id) })
+        const caller = String(context?.sessionID || "")
+        const existingStates = await scanAllStates(ctx)
+        const depth = createDepthForCaller(existingStates, caller)
+        if (depth > 1) {
+          return errResult(
+            "unauthorized",
+            `swarm.create error: depth cap exceeded; caller ${redactSessionID(caller)} would create a swarm at depth ${depth} (max 1).`,
+          )
+        }
+        const id = await initSwarm(ctx, context?.sessionID, { nameHint: name, title: name, depth })
+        return okResult({ swarmId: id, id, depth, stateDir: swarmDir(ctx, id) })
       } catch (e) {
         return errFrom(e, "swarm.create error: ")
       }
@@ -288,6 +322,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
               ? cleanNameList(validation.dependsOn)
               : cleanNameList(input.dependsOn)
           const generation = existing ? Number(existing.generation || 0) + 1 : 1
+          const previousGeneration = existing ? Number(existing.generation || 0) || 0 : 0
           state.members = state.members ?? {}
           const pendingSince = Date.now()
           const memberId = newMemberIdForState(state)
@@ -322,6 +357,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
           return {
             ok: true as const,
             generation,
+            previousGeneration,
             parentID: state.coordinatorSessionID || callerSessionID,
             memberId: record.memberId,
             group: groupValue,
@@ -464,6 +500,13 @@ export function registerWriteTools(ctx: any, editor: any): void {
           member.lastPostSeq = 0
           delete member.cursor
           delete member.error
+          // Generation replaced a failed record: the old generation DONE
+          // must not satisfy deps or dedupe the new generation first DONE.
+          // Clear before ensureDoneSeqs below so a board backfill cannot
+          // resurrect the previous generation entry.
+          if (Number(reserve.generation || 0) !== Number((reserve as any).previousGeneration || 0)) {
+            clearDoneSeq(state, name)
+          }
           let blocked = false
           let unsatisfied: string[] = []
           if (member.dependsOn.length > 0) {
@@ -642,7 +685,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
 
   editor.add({
     name: "post",
-    description: "Post to the swarm board. Mentions are the wake switch: mentioned targets are woken (always steered); a post with no mentions wakes nobody. Optional postId dedupes retries. Posts are accepted while the swarm is closing (wakes then go only to the coordinator) and rejected once done.",
+    description: "Post to the swarm board. Mentions are the wake switch: mentioned targets are woken (always steered); a post with no mentions wakes nobody. Optional postId dedupes retries. A repeat DONE post from the same member in the same generation appends quietly with dedupedDone:true and wakes nobody. Posts are accepted while the swarm is closing (wakes then go only to the coordinator) and rejected once done.",
     input: {
       type: "object",
       properties: {
@@ -766,6 +809,8 @@ export function registerWriteTools(ctx: any, editor: any): void {
             }
           }
           backfillDoneSeqs(state, board)
+          const senderMemberPre = memberBySession(state, sender)?.member
+          const repeatDone = isRepeatDone(state, !!senderMemberPre, from, text)
           const seq = Math.max(Number(state.lastSeq || 0), boardMaxOf(board)) + 1
           const ts = Date.now()
           const post: Record<string, any> = { seq, ts, from, text, mentions }
@@ -789,9 +834,11 @@ export function registerWriteTools(ctx: any, editor: any): void {
           }
           const resolved = resolveMentions(mentions)
           const coordinatorSessionID = String(state.coordinatorSessionID || "")
-          const targets = closing
-            ? resolved.targets.filter((t) => !!coordinatorSessionID && t.sessionID === coordinatorSessionID)
-            : resolved.targets
+          const targets = repeatDone
+            ? []
+            : closing
+              ? resolved.targets.filter((t) => !!coordinatorSessionID && t.sessionID === coordinatorSessionID)
+              : resolved.targets
           const unlocks: Array<{
             name: string
             sessionID: string
@@ -800,7 +847,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
             pendingBrief: string
             summaryLines: string[]
           }> = []
-          for (const unlockable of findUnlockable(state) as any[]) {
+          for (const unlockable of (repeatDone ? [] : findUnlockable(state)) as any[]) {
             const unlockName = String(unlockable?.name || "")
             const unlockMember = unlockName ? state.members?.[unlockName] : undefined
             if (!unlockMember || unlockMember.status !== "blocked") continue
@@ -822,6 +869,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
           return {
             ok: true as const,
             deduped: false,
+            dedupedDone: repeatDone,
             seq,
             from,
             post,
@@ -849,7 +897,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
         let skipped = 0
         let coalesced = 0
         let skippedBlocked = Number((committed as any).skippedBlocked || 0) || 0
-        const effectiveWake = !committed.deduped
+        const effectiveWake = !committed.deduped && !(committed as any).dedupedDone
         if (effectiveWake && committed.targets.length > 0) {
           const snapshotState = await readState(ctx, swarmId).catch(() => undefined)
           const outcomes = await Promise.all(
@@ -917,6 +965,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
           unlocked,
         }
         if (committed.deduped) result.deduped = true
+        if ((committed as any).dedupedDone) result.dedupedDone = true
         if (postId) result.postId = postId
         return okResult(result)
       } catch (e) {

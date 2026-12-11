@@ -273,7 +273,7 @@ export function registerReadTools(ctx: any, editor: any): void {
 
   editor.add({
     name: "status",
-    description: "Return swarm state, registered members, last sequence number, and last post time.",
+    description: "Return swarm state, summary counts by derived member state, an attention list (members needing attention, most urgent first), registered members, last sequence number, and last post time.",
     input: {
       type: "object",
       properties: { swarmId: { type: "string" } },
@@ -322,6 +322,19 @@ export function registerReadTools(ctx: any, editor: any): void {
         const lastSeq = boardMaxValue
         const stallMs = config(ctx).stallMs
         const now = Date.now()
+        const pendingWakesCount = countCollection(state.pendingWakes)
+        const wakeFailuresCount = countCollection(state.wakeFailures)
+        const summaryCounts: Record<string, number> = {
+          working: 0,
+          idle: 0,
+          stalled: 0,
+          blocked: 0,
+          pending: 0,
+          done: 0,
+          failed: 0,
+          killed: 0,
+        }
+        const attentionRaw: Array<{ name: string; reasons: string[]; blockedBy: string[]; lastPostSeq: number; ageMs: number | null }> = []
         const members: Record<string, any> = {}
         for (const [memberName, memberValue] of Object.entries(state.members ?? {})) {
           const memberObj = (memberValue ?? {}) as any
@@ -350,6 +363,26 @@ export function registerReadTools(ctx: any, editor: any): void {
                 depMember.status === "failed"
               )
             })
+          const unreadCount = Math.max(0, boardMaxValue - effectiveCursor)
+          const ageMs: number | null = lastSeenMs ? Math.max(0, now - lastSeenMs) : null
+          const ageForStall = ageMs === null ? Number.POSITIVE_INFINITY : ageMs
+          summaryCounts[derived] = (summaryCounts[derived] ?? 0) + 1
+          const reasons: string[] = []
+          if (deadlock) reasons.push("deadlock")
+          if (blockedBy.length > 0) reasons.push("blockedBy")
+          if (unreadCount > 0) reasons.push("unread")
+          if (pendingWakesCount > 0) reasons.push("pendingWakes")
+          if (wakeFailuresCount > 0) reasons.push("wakeFailures")
+          if (ageForStall >= stallMs) reasons.push("stalled")
+          if (reasons.length > 0) {
+            attentionRaw.push({
+              name: memberName,
+              reasons,
+              blockedBy: [...blockedBy],
+              lastPostSeq: Number(memberObj.lastPostSeq || 0),
+              ageMs,
+            })
+          }
           members[memberName] = {
             sessionID: redactSessionID(memberObj.sessionID || ""),
             owner: redactSessionID(memberObj.owner || ""),
@@ -362,7 +395,7 @@ export function registerReadTools(ctx: any, editor: any): void {
             killed: !!memberObj.killed,
             cursor: effectiveCursor,
             effectiveCursor,
-            unread: Math.max(0, boardMaxValue - effectiveCursor),
+            unread: unreadCount,
             lastSeenAt: lastSeenMs ? new Date(lastSeenMs).toISOString() : null,
             lastPostSeq: Number(memberObj.lastPostSeq || 0),
             lastWakeSeq: lastWakeSeqOf(state, memberName, String(memberObj.sessionID || "")),
@@ -375,6 +408,26 @@ export function registerReadTools(ctx: any, editor: any): void {
             deadlock,
           }
         }
+        // Attention first: deadlock and dependency blocks outrank stalls,
+        // wake trouble, then plain unread mail; older age breaks ties.
+        const attentionWeight: Record<string, number> = {
+          deadlock: 16,
+          blockedBy: 8,
+          stalled: 4,
+          pendingWakes: 2,
+          wakeFailures: 2,
+          unread: 1,
+        }
+        const attention = [...attentionRaw].sort((a, b) => {
+          const score = (e: (typeof attentionRaw)[number]) =>
+            e.reasons.reduce((sum: number, r: string) => sum + (attentionWeight[r] ?? 0), 0)
+          const byScore = score(b) - score(a)
+          if (byScore !== 0) return byScore
+          const ageA = a.ageMs === null ? Number.POSITIVE_INFINITY : a.ageMs
+          const ageB = b.ageMs === null ? Number.POSITIVE_INFINITY : b.ageMs
+          if (ageB !== ageA) return ageB - ageA
+          return a.name.localeCompare(b.name)
+        })
         return okResult(
             {
               id: state.id,
@@ -382,6 +435,8 @@ export function registerReadTools(ctx: any, editor: any): void {
               status: state.status,
               projectHash: state.projectHash,
               coordinatorSessionID: redactSessionID(state.coordinatorSessionID),
+              summary: { counts: summaryCounts, total: Object.keys(members).length },
+              attention,
               members,
               lastSeq,
               lastPostAt: state.lastPostAt ? new Date(Number(state.lastPostAt)).toISOString() : null,

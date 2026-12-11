@@ -5,7 +5,19 @@
 
 import { memberBySession, mentionTokenMatchesMember, readBoard, readState, withQueue, writeState } from "./store.ts"
 
-/** Plain @name tokens, ignoring the @ inside email-like strings. */
+/**
+ * Plain @name tokens, ignoring the @ inside email-like strings.
+ * Fenced code blocks and inline code spans are stripped from the text
+ * before the scan, so example or coordinator tokens shown inside code do
+ * not resolve as mentions. The explicit mentions array is untouched.
+ */
+export function stripCodeSpans(text: string): string {
+  return String(text || "")
+    .replace(/```[\s\S]*?(?:```|$)/g, " ")
+    .replace(/~~~[\s\S]*?(?:~~~|$)/g, " ")
+    .replace(/``[\s\S]*?``|`[^`\n]*`/g, " ")
+}
+
 export function parseMentions(text: string, explicit: any): string[] {
   const out = new Set<string>()
   if (Array.isArray(explicit)) {
@@ -13,7 +25,7 @@ export function parseMentions(text: string, explicit: any): string[] {
   }
   const re = /(^|[^\w.])@([A-Za-z0-9_.-]+\*?)/g
   let match: RegExpExecArray | null
-  while ((match = re.exec(text || ""))) out.add(match[2].replace(/[.,;:!?]+$/, ""))
+  while ((match = re.exec(stripCodeSpans(text || "")))) out.add(match[2].replace(/[.,;:!?]+$/, ""))
   return [...out]
 }
 

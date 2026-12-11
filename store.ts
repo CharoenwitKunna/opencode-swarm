@@ -379,14 +379,16 @@ export async function mirrorPost(ctx: any, id: string, post: any): Promise<void>
 export async function initSwarm(
   ctx: any,
   sessionID: string,
-  opts?: { nameHint?: string; title?: string },
+  opts?: { nameHint?: string; title?: string; depth?: number },
 ): Promise<string> {
   const title = truncateTitle(opts?.title ?? opts?.nameHint ?? "")
   const id = newId(opts?.nameHint ?? title)
   const now = Date.now()
+  const depthRaw = Number(opts?.depth ?? 0)
   const state = {
     id,
     title,
+    depth: Number.isFinite(depthRaw) && depthRaw > 0 ? Math.floor(depthRaw) : 0,
     status: "open",
     createdAt: new Date(now).toISOString(),
     coordinatorSessionID: String(sessionID || ""),
@@ -475,7 +477,7 @@ export function derivedMemberState(member: any, nowMs: number, stallMs: number):
     return storedStatus
   const lastSeenMs = timeMsOf(member?.lastSeenAt)
   const age = lastSeenMs ? Math.max(0, nowMs - lastSeenMs) : Number.POSITIVE_INFINITY
-  if (age >= stallMs) return "blocked"
+  if (age >= stallMs) return "stalled"
   if (age < 60000) return "working"
   return "idle"
 }
@@ -495,6 +497,33 @@ export function isLiveMember(member: any): boolean {
   if (!member || !member.sessionID) return false
   if (member.killed) return false
   return member.status !== "killed" && member.status !== "failed" && member.status !== "pending" && member.status !== "done"
+}
+
+// Depth cap for swarm_create (scratch nesting): a caller who coordinates a
+// swarm or is a live member of one creates the next level down at that
+// swarm depth + 1. The deepest such swarm governs when several match. A
+// caller found nowhere starts at depth 0. Pure over plain state objects so
+// it can be stub-checked without storage.
+export function createDepthForCaller(states: any[], callerSessionID: string): number {
+  const caller = String(callerSessionID || "")
+  if (!caller) return 0
+  let deepest = -1
+  for (const state of states ?? []) {
+    if (!state || typeof state !== "object") continue
+    const asCoordinator = String(state.coordinatorSessionID || "") === caller
+    let asLiveMember = false
+    for (const member of Object.values(state.members ?? {}) as any[]) {
+      if (member?.sessionID && String(member.sessionID) === caller && isLiveMember(member)) {
+        asLiveMember = true
+        break
+      }
+    }
+    if (!asCoordinator && !asLiveMember) continue
+    const raw = Number(state.depth ?? 0)
+    const depth = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0
+    if (depth > deepest) deepest = depth
+  }
+  return deepest < 0 ? 0 : deepest + 1
 }
 
 export function senderName(state: any, sessionID: string): string | undefined {
@@ -633,6 +662,31 @@ export function recordDonePost(state: any, post: any): void {
   if (!from || !Number.isFinite(seq) || !isDoneText(post?.text)) return
   const current = state.doneSeqs[from]
   if (typeof current !== "number" || seq < current) state.doneSeqs[from] = seq
+}
+
+export function hasRecordedDone(state: any, name: unknown): boolean {
+  const key = cleanMemberName(name)
+  if (!key || !hasDoneSeqs(state)) return false
+  const seq = state.doneSeqs[key]
+  return typeof seq === "number" && Number.isFinite(seq)
+}
+
+// Repeat DONE predicate for the post queue: a member (not the coordinator)
+// posting DONE-start text when a DONE seq is already recorded for its name.
+// doneSeqs is keyed by name only, so generation scoping comes from clearing
+// the entry when a failed member is replaced at a new generation (spawn
+// finalize); the first DONE of a new generation therefore never matches.
+export function isRepeatDone(state: any, senderIsMember: boolean, name: unknown, text: unknown): boolean {
+  return !!senderIsMember && isDoneText(text) && hasRecordedDone(state, name)
+}
+
+export function clearDoneSeq(state: any, name: unknown): void {
+  if (!state || typeof state !== "object") return
+  // Seed the map when absent so a later board backfill cannot resurrect
+  // the cleared entry from board history.
+  if (!hasDoneSeqs(state)) state.doneSeqs = {}
+  const key = cleanMemberName(name)
+  if (key) delete state.doneSeqs[key]
 }
 
 export function backfillDoneSeqs(state: any, posts: any[]): boolean {
