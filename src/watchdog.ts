@@ -10,6 +10,191 @@ const WATCHDOG_MS = 15000
 const WAKE_MAX_ATTEMPTS = 5
 let sweepInFlight = false
 
+// Session activity tracking from the OpenCode event stream. Live probe
+// (server 2.5.1, /api/event) envelopes carry top level id, created (ms),
+// type, durable and data; these execution events carry data.sessionID.
+// session.idle is in the client event union but was not emitted in the
+// probe runs; execution.succeeded was the terminal event observed.
+// Direct session.shell calls only emit session.shell.*, so they are not
+// part of this set. An agent shell tool emits execution/tool/step events.
+export interface SessionActivity {
+  running: Set<string>
+  lastAt: Map<string, number>
+}
+
+export const ACTIVITY_START_TYPES = [
+  "session.execution.started",
+  "session.tool.called",
+  "session.step.started",
+] as const
+
+export const ACTIVITY_END_TYPES = [
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+  "session.idle",
+] as const
+
+export const ACTIVITY_EVENT_TYPES: string[] = [...ACTIVITY_START_TYPES, ...ACTIVITY_END_TYPES]
+
+const ACTIVITY_START_SET = new Set<string>(ACTIVITY_START_TYPES)
+const ACTIVITY_END_SET = new Set<string>(ACTIVITY_END_TYPES)
+
+export function newSessionActivity(): SessionActivity {
+  return { running: new Set<string>(), lastAt: new Map<string, number>() }
+}
+
+export function sessionIDOfEvent(event: any): string {
+  const data = event?.data
+  const candidates = [
+    data?.sessionID,
+    data?.sessionId,
+    event?.sessionID,
+    event?.sessionId,
+    typeof data?.session === "object" ? data.session?.id : undefined,
+  ]
+  for (const candidate of candidates) {
+    const sid = String(candidate || "")
+    if (sid) return sid
+  }
+  return ""
+}
+
+// Apply one event to the activity maps. Start events mark the session
+// running; end events remove it from running but keep lastAt. Unknown
+// types are ignored. Returns true when a session id was applied.
+export function applyActivityEvent(activity: SessionActivity, event: any, now: number = Date.now()): boolean {
+  if (!activity || !event || typeof event !== "object") return false
+  const type = String(event.type || "")
+  const isStart = ACTIVITY_START_SET.has(type)
+  const isEnd = ACTIVITY_END_SET.has(type)
+  if (!isStart && !isEnd) return false
+  const sid = sessionIDOfEvent(event)
+  if (!sid) return false
+  const created = Number(event.created)
+  const at = Number.isFinite(created) && created > 0 ? created : now
+  if (!activity.running) activity.running = new Set<string>()
+  if (!activity.lastAt) activity.lastAt = new Map<string, number>()
+  activity.lastAt.set(sid, at)
+  if (isStart) activity.running.add(sid)
+  else activity.running.delete(sid)
+  return true
+}
+
+function activityIsRunning(activity: any, sid: string): boolean {
+  const running = activity?.running
+  if (!running) return false
+  if (typeof running.has === "function") return running.has(sid)
+  if (Array.isArray(running)) return running.includes(sid)
+  if (typeof running === "object") return sid in running
+  return false
+}
+
+function activityLastAt(activity: any, sid: string): number {
+  const lastAt = activity?.lastAt
+  if (!lastAt) return 0
+  const value = typeof lastAt.get === "function" ? lastAt.get(sid) : lastAt[sid]
+  const num = Number(value)
+  return Number.isFinite(num) ? num : 0
+}
+
+// Live for stall purposes: has a session, not killed, not done (brief
+// definition). This is intentionally looser than isLiveMember, which also
+// excludes pending and failed records; pending timeout handling in sweep
+// is unchanged and runs before this predicate is consulted.
+function isLiveForStall(member: any): boolean {
+  if (!member || !member.sessionID) return false
+  if (member.killed) return false
+  const status = String(member.status || "")
+  return status !== "killed" && status !== "done"
+}
+
+// Pure stall predicate. Board quiet uses the existing anchor logic
+// (lastPostAt, else createdAt) and the lastNudgeAt guard. On top of that,
+// every live member must be inactive: not in the running set and with no
+// activity timestamp inside stallMs. With no live members, or with no
+// activity data at all (events never arrived), this reduces to the
+// existing board-quiet behavior.
+export function shouldNudgeStall(state: any, now: number, activity: any, stallMs: number): boolean {
+  if (!state || typeof state !== "object") return false
+  const status = String(state.status || "open")
+  if (status !== "open") return false
+  const tsNow = Number(now)
+  const stall = Number(stallMs)
+  if (!Number.isFinite(tsNow) || !Number.isFinite(stall) || stall < 0) return false
+  const anchor =
+    Number(state.lastPostAt) > 0 ? Number(state.lastPostAt) : timeMsOf(state.createdAt) || Date.parse(state.createdAt || "") || 0
+  if (!anchor || tsNow - anchor < stall) return false
+  if (Number(state.lastNudgeAt || 0) >= anchor) return false
+  for (const member of Object.values(state.members ?? {}) as any[]) {
+    if (!isLiveForStall(member)) continue
+    const sid = String(member.sessionID)
+    if (activityIsRunning(activity, sid)) return false
+    const last = activityLastAt(activity, sid)
+    if (last && tsNow - last < stall) return false
+  }
+  return true
+}
+
+function unwrapData(value: any): any {
+  if (value && typeof value === "object" && "data" in value) return value.data
+  return value
+}
+
+// Best effort seed of the running set at startup, before any events can
+// arrive. ctx.session.active is not in the plugin SessionDomain pick, so
+// it is only used when present at runtime. The list fallback uses fields
+// observed live on SessionInfo: no status field, but time.busy marks the
+// last execution start and time.idle the last finish, so busy after idle
+// means running. Failures are ignored.
+async function seedActivity(ctx: any, activity: SessionActivity): Promise<void> {
+  const sess = ctx?.session
+  if (!sess) return
+  const markRunning = (sid: string, at: number) => {
+    if (!sid) return
+    activity.running.add(sid)
+    const prev = activity.lastAt.get(sid) || 0
+    activity.lastAt.set(sid, Math.max(prev, at || Date.now()))
+  }
+  try {
+    if (typeof sess.active === "function") {
+      const res = unwrapData(await sess.active())
+      if (res && typeof res === "object" && !Array.isArray(res)) {
+        for (const [sid, entry] of Object.entries(res as Record<string, any>)) {
+          const type = typeof entry === "string" ? entry : String(entry?.type || "")
+          if (type === "running" || type === "busy") markRunning(sid, Date.now())
+        }
+        return
+      }
+    }
+  } catch {}
+  try {
+    if (typeof sess.list !== "function") return
+    let res: any
+    try {
+      res = await sess.list({ limit: 200 } as any)
+    } catch {
+      res = await sess.list()
+    }
+    const entries = unwrapData(res)
+    const list = Array.isArray(entries) ? entries : Array.isArray(entries?.data) ? entries.data : []
+    for (const entry of list as any[]) {
+      const sid = String(entry?.id || entry?.sessionID || "")
+      if (!sid) continue
+      const status = entry?.status
+      const statusType = typeof status === "string" ? status : String(status?.type || "")
+      const busy = Number(entry?.time?.busy)
+      const idle = Number(entry?.time?.idle)
+      const byStatus = statusType === "running" || statusType === "busy"
+      const byTime = Number.isFinite(busy) && busy > 0 && (!Number.isFinite(idle) || idle <= 0 || busy > idle)
+      if (byStatus || byTime) {
+        const at = Number(entry?.time?.updated) || (Number.isFinite(busy) ? busy : 0) || Date.now()
+        markRunning(sid, at)
+      }
+    }
+  } catch {}
+}
+
 function pendingEntryMatches(entry: any, snapshot: any): boolean {
   if (!entry || !snapshot) return false
   if (snapshot.wakeId && entry.wakeId) return entry.wakeId === snapshot.wakeId
@@ -105,7 +290,7 @@ async function finalizeClosing(ctx: any, id: string): Promise<boolean> {
   return finalized
 }
 
-async function sweep(ctx: any, stallMs: number): Promise<void> {
+async function sweep(ctx: any, stallMs: number, activity: SessionActivity): Promise<void> {
   if (sweepInFlight) return
   sweepInFlight = true
   try {
@@ -142,7 +327,7 @@ async function sweep(ctx: any, stallMs: number): Promise<void> {
         const anchor =
           Number(fresh.lastPostAt) > 0 ? Number(fresh.lastPostAt) : Date.parse(fresh.createdAt || "") || 0
         let target: any = undefined
-        if (anchor && tsNow - anchor >= stallMs && !(Number(fresh.lastNudgeAt || 0) >= anchor)) {
+        if (shouldNudgeStall(fresh, tsNow, activity, stallMs)) {
           const idleMs = Math.max(0, Math.round((tsNow - anchor) / 1000))
           const monitorMember = fresh.members?.monitor
           if (monitorMember && isLiveMember(monitorMember)) {
@@ -204,11 +389,54 @@ async function sweep(ctx: any, stallMs: number): Promise<void> {
 }
 
 export function startWatchdog(ctx: any): () => Promise<void> {
+  const activity = newSessionActivity()
+  const controller = new AbortController()
+  let subscriptionLogged = false
+  let subscriptionErrorLogged = false
+  const runSubscription = async (): Promise<void> => {
+    try {
+      if (typeof ctx?.event?.subscribe !== "function") {
+        if (!subscriptionErrorLogged) {
+          subscriptionErrorLogged = true
+          console.error("[opencode-swarm] watchdog activity subscription unavailable; using board activity only")
+        }
+        return
+      }
+      const stream = ctx.event.subscribe({ types: [...ACTIVITY_EVENT_TYPES], signal: controller.signal } as any)
+      for await (const event of stream as AsyncIterable<any>) {
+        if (controller.signal.aborted) break
+        let applied = false
+        try {
+          applied = applyActivityEvent(activity, event)
+        } catch {}
+        // Log once, on the first matching activity event (not on the
+        // server.connected handshake), so a silently wrong type name
+        // stays visible as a missing log line.
+        if (applied && !subscriptionLogged) {
+          subscriptionLogged = true
+          console.log(
+            `[opencode-swarm] watchdog activity subscription active: ${ACTIVITY_EVENT_TYPES.join(",")}`,
+          )
+        }
+      }
+    } catch (e: any) {
+      if (!controller.signal.aborted && !subscriptionErrorLogged) {
+        subscriptionErrorLogged = true
+        console.error(
+          "[opencode-swarm] watchdog activity subscription failed; using board activity only:",
+          String(e?.message || e || ""),
+        )
+      }
+    }
+  }
+  void runSubscription().catch(() => {})
+  void seedActivity(ctx, activity).catch(() => {})
   const timer = setInterval(() => {
-    sweep(ctx, config(ctx).stallMs).catch(() => {})
+    sweep(ctx, config(ctx).stallMs, activity).catch(() => {})
   }, WATCHDOG_MS)
   ;(timer as any).unref?.()
   return async () => {
     clearInterval(timer)
+    controller.abort()
   }
 }
