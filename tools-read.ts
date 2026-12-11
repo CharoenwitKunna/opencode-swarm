@@ -158,7 +158,7 @@ export function registerReadTools(ctx: any, editor: any): void {
           const callerName = senderName(state, sender)
           if (!callerName) {
             return {
-              error: `swarm.board_read error: ${sender} is not the coordinator or a live member of ${swarmId}.`,
+              error: `swarm.board_read error: ${redactSessionID(sender)} is not the coordinator or a live member of ${swarmId}.`,
             }
           }
           const stored = cursorOf(state, sender, latest)
@@ -247,7 +247,7 @@ export function registerReadTools(ctx: any, editor: any): void {
         if (!callerName) {
           return errResult(
             "unauthorized",
-            `swarm.wait_until_mention error: ${caller} is not the coordinator or a live member of ${swarmId}.`,
+            `swarm.wait_until_mention error: ${redactSessionID(caller)} is not the coordinator or a live member of ${swarmId}.`,
           )
         }
         latestSeq = boardMaxOf(board)
@@ -314,7 +314,7 @@ export function registerReadTools(ctx: any, editor: any): void {
           if (!nextCallerName) {
             return errResult(
               "unauthorized",
-              `swarm.wait_until_mention error: ${caller} is not the coordinator or a live member of ${swarmId}.`,
+              `swarm.wait_until_mention error: ${redactSessionID(caller)} is not the coordinator or a live member of ${swarmId}.`,
             )
           }
           callerName = nextCallerName
@@ -349,7 +349,7 @@ export function registerReadTools(ctx: any, editor: any): void {
         if (!senderName(state, caller)) {
           return errResult(
             "unauthorized",
-            `swarm.status error: ${caller} is not the coordinator or a live member of ${String(input.swarmId || "")}.`,
+            `swarm.status error: ${redactSessionID(caller)} is not the coordinator or a live member of ${String(input.swarmId || "")}.`,
           )
         }
         const boardMax = Number(state.lastSeq || 0) || 0

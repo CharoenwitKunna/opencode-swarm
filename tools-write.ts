@@ -6,7 +6,7 @@
 import { promises as fs } from "node:fs"
 import { join } from "node:path"
 import { workerBrief } from "./protocol.ts"
-import { boardMaxOf, config, copySwarmPosts, cursorOf, initSwarm, isLiveMember, memberBySession, migrateLegacyBoard, mirrorPost, newId, putPost, readBoard, readState, splitModel, swarmDir, truncateTitle, withQueue, writeExportSnapshot, writeState } from "./store.ts"
+import { boardMaxOf, config, copySwarmPosts, cursorOf, initSwarm, isLiveMember, memberBySession, migrateLegacyBoard, mirrorPost, newId, putPost, readBoard, readState, redactSessionID, splitModel, swarmDir, truncateTitle, withQueue, writeExportSnapshot, writeState } from "./store.ts"
 import { dispatchWake, formatWakeText, parseMentions, resolveTarget, senderName } from "./wake.ts"
 import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, textResult, TOOL_OPTIONS } from "./tools-shared.ts"
 
@@ -594,7 +594,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
             return {
               ok: false as const,
               code: "unauthorized" as const,
-              error: `swarm.post error: ${sender} is not the coordinator or a member of ${swarmId}.`,
+              error: `swarm.post error: ${redactSessionID(sender)} is not the coordinator or a member of ${swarmId}.`,
             }
           }
           if (text.length > 20000) {
