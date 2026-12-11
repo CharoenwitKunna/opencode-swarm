@@ -18,6 +18,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
 import { coordinatorProtocol, workerBrief } from "./protocol.ts"
 import { config, projectHash, swarmDir, truncateTitle, titleFromPrompt, newId, readState, writeState, readBoard, writeBoard, mirrorPost, initSwarm, withQueue, cursorOf, boardMaxOf, timeMsOf, isLiveMember, senderName, resolveTarget, memberBySession, redactSessionID, writeExportSnapshot, splitModel } from "./store.ts"
+import { parseMentions, wake, wakePostTargets } from "./wake.ts"
 
 const execFileAsync = promisify(execFile)
 
@@ -51,17 +52,6 @@ function textResult(value: string): { content: string } {
 
 
 
-/** Plain @name tokens, ignoring the @ inside email-like strings. */
-function parseMentions(text: string, explicit: any): string[] {
-  const out = new Set<string>()
-  if (Array.isArray(explicit)) {
-    for (const m of explicit) if (typeof m === "string" && m.trim()) out.add(m.trim().replace(/^@/, ""))
-  }
-  const re = /(^|[^\w.])@([A-Za-z0-9_.-]+)/g
-  let match: RegExpExecArray | null
-  while ((match = re.exec(text || ""))) out.add(match[2].replace(/[.,;:!?]+$/, ""))
-  return [...out]
-}
 
 
 
@@ -80,20 +70,6 @@ function parseMentions(text: string, explicit: any): string[] {
 
 
 
-// Wake delivery: prefer a synthetic message. The model reads it as input, it
-// is stored with type "synthetic" instead of "user", and it starts an idle
-// agent (verified live: a synthetic-only wake restarted an idle swarm worker,
-// which then posted to the board). Delivery stays "queue" so a busy member
-// finishes its current work before the wake lands, same as the old prompt
-// path. Fall back to a queued prompt only when synthetic is not a function.
-// A synthetic throw is a failed wake; it propagates with no second attempt.
-async function wake(ctx: any, sessionID: string, text: string): Promise<void> {
-  if (typeof ctx?.session?.synthetic === "function") {
-    await ctx.session.synthetic({ sessionID, text, delivery: "queue" } as any)
-    return
-  }
-  await ctx.session.prompt({ sessionID, text, delivery: "queue" } as any)
-}
 
 async function assertPermission(ctx: any, c: any, action: string): Promise<void> {
   await ctx.permission.assert({
@@ -843,26 +819,9 @@ export default Plugin.define({
             const failed: string[] = []
             const effectiveWake = shouldWake && !committed.deduped
             if (effectiveWake) {
-              for (const target of committed.targets) {
-                let stillOpen = false
-                try {
-                  const liveState = await readState(ctx, swarmId)
-                  stillOpen = liveState?.status === "open"
-                } catch {
-                  stillOpen = false
-                }
-                if (!stillOpen) break
-                const wakeText =
-                  `Swarm board: Post #${seq} from @${committed.from} mentions you. ` +
-                  `Read new posts with swarm_board_read. ` +
-                  `wakeId:${swarmId}/${seq}/${target.name}/${target.generation ?? 0}`
-                try {
-                  await wake(ctx, target.sessionID, wakeText)
-                  woken.push(target.name)
-                } catch {
-                  failed.push(target.name)
-                }
-              }
+              const dispatched = await wakePostTargets(ctx, swarmId, committed.targets, seq, committed.from)
+              woken.push(...dispatched.woken)
+              failed.push(...dispatched.failed)
             }
             const result: Record<string, any> = {
               seq,
