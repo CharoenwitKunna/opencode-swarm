@@ -9,10 +9,6 @@ import { dispatchWake, wakeMemberByName } from "./wake.ts"
 const WATCHDOG_MS = 15000
 const WAKE_MAX_ATTEMPTS = 5
 let sweepInFlight = false
-// Thrown inside a withState fn to abort its always-write when a sweep made
-// no change (for example a swarm that is not closing). The caller catch
-// identity-checks it and leaves any already-flagged outcome intact.
-const SKIP_STATE_WRITE = new Error("watchdog: no state change to write")
 
 function pendingEntryMatches(entry: any, snapshot: any): boolean {
   if (!entry || !snapshot) return false
@@ -80,31 +76,26 @@ async function processPendingWakes(ctx: any, id: string): Promise<void> {
   }
 }
 
-// Closing finalize. finalizeClose runs inside withState; the snapshot
-// export is best-effort and runs after the queue releases. The common
-// not-closing case and the no-change case throw SKIP_STATE_WRITE so the
-// always-write in withState does not rewrite unchanged state every sweep.
+// Closing finalize. finalizeClose runs inside withState with write:false;
+// finalizeClose writes the flipped state itself, so that single write stays
+// the only one. The snapshot export is best-effort and runs after the queue
+// releases.
 async function finalizeClosing(ctx: any, id: string): Promise<boolean> {
   let finalized = false
   try {
     await withState(ctx, id, async (state: any) => {
-      if (!state || state.status !== "closing") throw SKIP_STATE_WRITE
-      // finalizeClose writes the flipped state itself; flag and skip the
-      // withState write-back so that single write stays the only one.
+      if (!state || state.status !== "closing") return
       if (await finalizeClose(ctx, id, state)) {
         finalized = true
-        throw SKIP_STATE_WRITE
+        return
       }
       try {
         const after = await readState(ctx, id)
         if (after && after.status !== "closing") finalized = true
       } catch {}
-      throw SKIP_STATE_WRITE
-    })
-  } catch (e) {
-    // SKIP_STATE_WRITE keeps finalized as flagged above for a concurrent
-    // finalize; any other read/finalize failure clears it.
-    if (e !== SKIP_STATE_WRITE) finalized = false
+    }, { write: false })
+  } catch {
+    finalized = false
   }
   if (finalized) {
     try {
@@ -188,27 +179,15 @@ async function sweep(ctx: any, stallMs: number): Promise<void> {
           `wakeId:${id}/watchdog/${outcome.target.name}/${outcome.target.generation}`
         let nudgeResult: any = undefined
         try {
-          // Monitor resolves by name via wakeMemberByName from the detection
-          // snapshot. Coordinator keeps the dispatchWake snapshot path used
-          // as before (explicit sessionID/generation, fresh recheck inside).
-          nudgeResult =
-            outcome.target.name === "coordinator"
-              ? await dispatchWake(ctx, {
-                  swarmId: id,
-                  targetName: outcome.target.name,
-                  sessionID: outcome.target.sessionID,
-                  generation: outcome.target.generation,
-                  seq: 0,
-                  kind: "watchdog",
-                  text: wakeText,
-                })
-              : await wakeMemberByName(ctx, outcome.state, outcome.target.name, "watchdog", wakeText, 0)
+          // Both monitor and coordinator resolve by name via wakeMemberByName
+          // from the detection snapshot; coordinator generation is 0 inside.
+          nudgeResult = await wakeMemberByName(ctx, outcome.state, outcome.target.name, "watchdog", wakeText, 0)
         } catch {
           nudgeResult = { delivered: false }
         }
         // Stamp lastNudgeAt only after a successful wake, so a failed nudge
-        // is retried next sweep (dispatchWake queued its outbox entry, and
-        // wakeMemberByName delegates to dispatchWake for the monitor path).
+        // is retried next sweep (the wake queued its outbox entry inside
+        // dispatchWake).
         if (nudgeResult?.delivered) {
           await withState(ctx, id, (fresh: any) => {
             if (fresh?.status === "open") fresh.lastNudgeAt = Date.now()

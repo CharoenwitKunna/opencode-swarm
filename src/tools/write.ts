@@ -6,7 +6,7 @@
 import { promises as fs } from "node:fs"
 import { join } from "node:path"
 import { workerBrief } from "../protocol.ts"
-import { backfillDoneSeqs, boardMaxOf, buildMemberRecord, clearDoneSeq, config, copySwarmPosts, createDepthForCaller, cursorOf, ensureDoneSeqs, exportSnapshot, findUnlockable, initSwarm, isLiveMember, isRepeatDone, memberBySession, migrateLegacyBoard, mirrorPost, newId, newMemberIdForState, normalizeDependsOn, putPost, readBoard, readState, recordDonePost, redactSessionID, resolveMentionTargets, scanAll, senderName, splitModel, storageRemove, swarmDir, truncateTitle, unsatisfiedDeps, withQueue, withState, writeState } from "../store.ts"
+import { backfillDoneSeqs, boardMaxOf, buildMemberRecord, clearDoneSeq, config, copySwarmPosts, createDepthForCaller, cursorOf, ensureDoneSeqs, exportSnapshot, findUnlockable, initSwarm, isLiveMember, isRepeatDone, memberBySession, migrateLegacyBoard, mirrorPost, newId, newMemberIdForState, normalizeDependsOn, putPost, readBoard, readState, recordDonePost, redactSessionID, resolveCaller, resolveMentionTargets, scanAll, splitModel, storageRemove, swarmDir, truncateTitle, unsatisfiedDeps, withQueue, withState, writeState } from "../store.ts"
 import { dispatchWake, formatWakeText, parseMentions, wakeMemberByName } from "../wake.ts"
 import { msg, TOOL_OPTIONS, withPermission } from "./shared.ts"
 
@@ -661,7 +661,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
               error: `swarm.post error: swarm ${swarmId} is ${state.status}; cannot post to a non-open swarm.`,
             }
           }
-          const from = senderName(state, sender)
+          const from = resolveCaller(state, sender).name
           if (!from) {
             return {
               ok: false as const,

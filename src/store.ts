@@ -106,15 +106,16 @@ export async function writeState(ctx: any, id: string, state: any): Promise<void
   await ctx.storage.set(`swarm/${id}/state`, state)
 }
 
-// Transaction helper: queue, read, run fn(state), always write state back
-// to the swarmId argument after fn returns normally, return fn result.
-// If fn throws or rejects, nothing is written and the error propagates.
-// Board access inside fn is the caller's explicit readBoard call only.
-export async function withState<T>(ctx: any, swarmId: string, fn: (state: any) => Promise<T> | T): Promise<T> {
+// Transaction helper: queue, read, run fn(state), write state back to the
+// swarmId argument after fn returns normally (unless opts.write is false),
+// return fn result. If fn throws or rejects, nothing is written and the
+// error propagates. Board access inside fn is the caller's explicit
+// readBoard call only.
+export async function withState<T>(ctx: any, swarmId: string, fn: (state: any) => Promise<T> | T, opts?: { write?: boolean }): Promise<T> {
   return withQueue(swarmId, async () => {
     const state = await readState(ctx, swarmId)
     const result = await fn(state)
-    await writeState(ctx, swarmId, state)
+    if (opts?.write !== false) await writeState(ctx, swarmId, state)
     return result
   })
 }
@@ -570,10 +571,6 @@ export function resolveCaller(
     return { role: "none", name: null, memberId, member }
   }
   return { role: "member", name: found.name, memberId, member }
-}
-
-export function senderName(state: any, sessionID: string): string | undefined {
-  return resolveCaller(state, sessionID).name ?? undefined
 }
 
 export function newMemberId(): string {
