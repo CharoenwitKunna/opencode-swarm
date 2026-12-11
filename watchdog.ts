@@ -3,8 +3,7 @@
  * retry, closing-swarm finalize, and pending timeouts.
  */
 
-import * as store from "./store.ts"
-import { config, isLiveMember, readState, timeMsOf, withQueue, writeState } from "./store.ts"
+import { config, exportSnapshot, finalizeClose, isLiveMember, readState, scanAll, timeMsOf, withQueue, writeState } from "./store.ts"
 import { dispatchWake } from "./wake.ts"
 
 const WATCHDOG_MS = 15000
@@ -78,21 +77,15 @@ async function processPendingWakes(ctx: any, id: string): Promise<void> {
   }
 }
 
-// Closing finalize. store.finalizeClose and store.exportSnapshot are looked
-// up by their spec names at call time (with writeExportSnapshot as the
-// fallback export name) so this file does not depend on import-time binding
-// while the store side lands. finalizeClose runs inside withQueue; the
-// snapshot export is best-effort and runs after the queue releases.
+// Closing finalize. finalizeClose runs inside withQueue; the snapshot
+// export is best-effort and runs after the queue releases.
 async function finalizeClosing(ctx: any, id: string): Promise<boolean> {
   let finalized = false
   try {
     finalized = await withQueue(id, async () => {
       const fresh = await readState(ctx, id)
       if (!fresh || fresh.status !== "closing") return false
-      const finalizeClose = (store as any).finalizeClose
-      if (typeof finalizeClose !== "function") return false
-      const result = await finalizeClose(ctx, id, fresh)
-      if (result === true || result?.finalized === true || result?.ok === true) return true
+      if (await finalizeClose(ctx, id, fresh)) return true
       try {
         const after = await readState(ctx, id)
         return !!after && after.status !== "closing"
@@ -105,44 +98,26 @@ async function finalizeClosing(ctx: any, id: string): Promise<boolean> {
   }
   if (finalized) {
     try {
-      const exportSnapshot = (store as any).exportSnapshot ?? (store as any).writeExportSnapshot
-      if (typeof exportSnapshot === "function") await exportSnapshot(ctx, id)
+      await exportSnapshot(ctx, id)
     } catch {}
   }
   return finalized
 }
 
-export async function sweep(ctx: any, stallMs: number): Promise<void> {
+async function sweep(ctx: any, stallMs: number): Promise<void> {
   if (sweepInFlight) return
   sweepInFlight = true
   try {
     const ids: string[] = []
     const seenIds = new Set<string>()
-    let after: any = undefined
-    let guard = 0
-    while (guard++ < 1000) {
-      let result: any
-      try {
-        const args: Record<string, any> = { prefix: "swarm/", limit: 100 }
-        if (after !== undefined) args.after = after
-        result = await ctx.storage.scan(args)
-      } catch {
-        break
+    for (const entry of await scanAll(ctx, "swarm/")) {
+      const key = typeof entry?.key === "string" ? entry.key : ""
+      if (!key.endsWith("/state")) continue
+      const id = key.slice("swarm/".length, -"/state".length)
+      if (!seenIds.has(id)) {
+        seenIds.add(id)
+        ids.push(id)
       }
-      const entries: any[] = Array.isArray(result) ? result : (result?.entries ?? result?.items ?? [])
-      for (const entry of entries) {
-        const key = typeof entry?.key === "string" ? entry.key : ""
-        if (!key.endsWith("/state")) continue
-        const id = key.slice("swarm/".length, -"/state".length)
-        if (!seenIds.has(id)) {
-          seenIds.add(id)
-          ids.push(id)
-        }
-      }
-      let next: any = result?.next ?? result?.cursor ?? result?.nextCursor ?? result?.after
-      if (next && typeof next === "object") next = next.after ?? next.cursor ?? next.next ?? undefined
-      if (!next || next === after) break
-      after = next
     }
     for (const id of ids) {
       // Detect pending timeouts and any stall target inside the per-swarm

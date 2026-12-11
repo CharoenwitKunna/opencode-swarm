@@ -6,9 +6,9 @@
 import { promises as fs } from "node:fs"
 import { join } from "node:path"
 import { workerBrief } from "./protocol.ts"
-import { boardMaxOf, config, copySwarmPosts, cursorOf, initSwarm, isLiveMember, memberBySession, migrateLegacyBoard, mirrorPost, newId, putPost, readBoard, readState, redactSessionID, splitModel, swarmDir, truncateTitle, withQueue, writeExportSnapshot, writeState } from "./store.ts"
-import { dispatchWake, formatWakeText, parseMentions, resolveTarget, senderName } from "./wake.ts"
-import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, textResult, TOOL_OPTIONS } from "./tools-shared.ts"
+import { boardMaxOf, config, copySwarmPosts, cursorOf, exportSnapshot, initSwarm, isLiveMember, memberBySession, migrateLegacyBoard, mirrorPost, newId, putPost, readBoard, readState, redactSessionID, resolveTarget, senderName, splitModel, storageRemove, swarmDir, truncateTitle, withQueue, writeState } from "./store.ts"
+import { dispatchWake, formatWakeText, parseMentions } from "./wake.ts"
+import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, TOOL_OPTIONS } from "./tools-shared.ts"
 
 function rosterOf(state: any): string[] {
   return Object.keys(state?.members ?? {})
@@ -22,8 +22,8 @@ function clampGraceMs(value: unknown): number {
   return Math.min(MAX_GRACE_MS, Math.max(0, Math.floor(value)))
 }
 
-// Landed store.ts has no legacy-detect helper, so detection is a direct
-// storage check on the legacy board key before calling migrateLegacyBoard.
+// Legacy board present (non-empty array on the legacy key): migrate it to
+// per-post keys before committing new posts.
 async function migrateLegacyIfPresent(ctx: any, swarmId: string, state?: any): Promise<void> {
   let legacyPresent = false
   try {
@@ -36,27 +36,21 @@ async function migrateLegacyIfPresent(ctx: any, swarmId: string, state?: any): P
 type WakeTarget = { name: string; sessionID: string; generation: number }
 type DispatchResult = { status: "woken" | "failed" | "skipped" | "coalesced"; skipped: number; coalesced: number }
 
-// wake.ts dispatchWake returns { delivered, coalesced?, status?, reason? }:
-// status "woken" or "coalesced" on delivery paths, "failed" on send errors
-// (also enqueued to the outbox), and reason "stale" when the target check
-// rejects the wake. Stale rejection is counted here as skipped.
+// wake.ts dispatchWake returns { delivered, coalesced?, suppressed?, status?, reason? }:
+// status "woken" on delivery, "coalesced"/"suppressed" on coalesced paths,
+// "failed" on send errors (also enqueued to the outbox), and reason "stale"
+// when the target check rejects the wake. Stale rejection counts as skipped.
 function parseDispatchResult(raw: any): DispatchResult {
-  const status = String(raw?.status ?? raw?.outcome ?? "").toLowerCase()
-  const reason = String(raw?.reason ?? "").toLowerCase()
-  if (status.includes("coalesc") || status.includes("suppres") || raw?.coalesced === true || raw?.suppressed === true) {
+  if (raw?.coalesced === true || raw?.suppressed === true || raw?.status === "coalesced" || raw?.status === "suppressed") {
     return { status: "coalesced", skipped: 0, coalesced: 1 }
   }
-  if (status.includes("stale") || reason.includes("stale") || status.includes("skip")) {
+  if (raw?.status === "stale") {
     return { status: "skipped", skipped: 1, coalesced: 0 }
   }
-  if (raw?.delivered === false || status.includes("fail") || status.includes("error")) {
+  if (raw?.delivered === false) {
     return { status: "failed", skipped: 0, coalesced: 0 }
   }
   return { status: "woken", skipped: 0, coalesced: 0 }
-}
-
-function postWakeText(swarmId: string, post: any, target: WakeTarget): string {
-  return formatWakeText(post, target.name, swarmId, target.generation ?? 0)
 }
 
 export function registerWriteTools(ctx: any, editor: any): void {
@@ -151,13 +145,8 @@ export function registerWriteTools(ctx: any, editor: any): void {
           const newState = { ...state, id: newIdValue, title }
           await writeState(ctx, newIdValue, newState)
           await copySwarmPosts(ctx, oldId, newIdValue)
-          const removeKey = async (key: string) => {
-            if (typeof ctx?.storage?.remove === "function") await ctx.storage.remove(key)
-            else if (typeof ctx?.storage?.delete === "function") await ctx.storage.delete(key)
-            else await ctx.storage.set(key, null)
-          }
-          await removeKey(`swarm/${oldId}/state`)
-          await removeKey(`swarm/${oldId}/board`)
+          await storageRemove(ctx, `swarm/${oldId}/state`)
+          await storageRemove(ctx, `swarm/${oldId}/board`)
           const oldDir = swarmDir(ctx, oldId)
           const newDir = swarmDir(ctx, newIdValue)
           try {
@@ -733,7 +722,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
                   sessionID: target.sessionID,
                   generation: target.generation ?? 0,
                   kind: "post",
-                  text: postWakeText(swarmId, committed.post, target),
+                  text: formatWakeText(committed.post, target.name, swarmId, target.generation ?? 0),
                   seq,
                   post: committed.post,
                   snapshotState,
@@ -976,10 +965,8 @@ export function registerWriteTools(ctx: any, editor: any): void {
         }
         let reportLine = ""
         try {
-          const snap = await writeExportSnapshot(ctx, swarmId)
-          reportLine = snap.ok
-            ? `Auto-export written to ${snap.path}`
-            : `Auto-export failed: ${snap.error}`
+          const snap = await exportSnapshot(ctx, swarmId)
+          reportLine = `Auto-export written to ${snap.path}`
         } catch (e) {
           reportLine = `Auto-export failed: ${msg(e)}`
         }

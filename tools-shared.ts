@@ -9,7 +9,7 @@ export function msg(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
 }
 
-export function textResult(value: string): { content: string } {
+function textResult(value: string): { content: string } {
   return { content: value }
 }
 

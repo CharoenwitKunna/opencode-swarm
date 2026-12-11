@@ -6,8 +6,6 @@
 
 import { memberBySession, readBoard, readState, withQueue, writeState } from "./store.ts"
 
-export { memberBySession, resolveTarget, senderName } from "./store.ts"
-
 /** Plain @name tokens, ignoring the @ inside email-like strings. */
 export function parseMentions(text: string, explicit: any): string[] {
   const out = new Set<string>()
@@ -20,35 +18,24 @@ export function parseMentions(text: string, explicit: any): string[] {
   return [...out]
 }
 
-export interface DispatchWakeOptions {
+interface DispatchWakeOptions {
   swarmId?: string
   targetName?: string
-  name?: string
-  /** Grouped target object used by some callers: { name, sessionID, generation }. */
-  target?: any
   sessionID: string
   generation?: number
   text: string
   seq?: number
   kind?: string
   wakeId?: string
-  /** Optional post sender for active-waiter filter checks (falls back to post.from, then board lookup by seq). */
-  postFrom?: string
-  /** Optional post mentions for active-waiter filter checks (falls back to post.mentions, then board lookup by seq). */
-  postMentions?: string[]
-  /** Optional full post object { seq, from, mentions, text } for active-waiter filter checks. */
+  /** Optional full post object { seq, from, mentions, text } for active-waiter filter checks (falls back to board lookup by seq). */
   post?: any
-  /** Internal: attempts value stored on the outbox entry when enqueued. */
-  attempts?: number
   /** Internal: set false when the caller (watchdog retry) owns the outbox entry. */
   enqueueOnFailure?: boolean
-  /** Internal routing override: role|synthetic-first|prompt. */
-  route?: string
   /** Optional fresh state snapshot for liveness/generation/coalesce checks; falls back to a fresh read. */
   snapshotState?: any
 }
 
-export interface DispatchWakeResult {
+interface DispatchWakeResult {
   delivered: boolean
   coalesced?: boolean
   /** True when delivery was skipped because the target is actively waiting (see registerActiveWaiter). */
@@ -61,9 +48,9 @@ export interface DispatchWakeResult {
 }
 
 const WAKE_TIMEOUT_MS = 10000
-export const WAKE_TEXT_CAP = 4000
+const WAKE_TEXT_CAP = 4000
 
-export interface ActiveWaiterFilter {
+interface ActiveWaiterFilter {
   /** Optional sender allowlist. When set, suppression applies only to posts from these senders. */
   from?: string[]
 }
@@ -102,23 +89,15 @@ function waiterKey(sessionID: string, swarmId: string): string {
 export function registerActiveWaiter(
   sessionID: string,
   swarmId: string,
-  startSeq?: number | ActiveWaiterFilter,
+  startSeq?: number,
   filter?: ActiveWaiterFilter,
 ): void {
   const sid = String(sessionID || "")
   const wid = String(swarmId || "")
   if (!sid || !wid) return
-  let start: number | undefined = undefined
-  let fromFilter: string[] | undefined = undefined
-  if (startSeq && typeof startSeq === "object") {
-    fromFilter = normalizeFromFilter((startSeq as ActiveWaiterFilter).from)
-  } else if (startSeq !== undefined && startSeq !== null) {
-    start = Number(startSeq) || 0
-  }
-  if (filter) {
-    const extra = normalizeFromFilter(filter.from)
-    if (extra !== undefined) fromFilter = extra
-  }
+  const start =
+    startSeq !== undefined && startSeq !== null ? Number(startSeq) || 0 : undefined
+  const fromFilter = filter ? normalizeFromFilter(filter.from) : undefined
   activeWaiters.set(waiterKey(sid, wid), {
     sessionID: sid,
     swarmId: wid,
@@ -150,10 +129,6 @@ export function unregisterActiveWaiter(sessionID: string, swarmId: string): bool
   return activeWaiters.delete(waiterKey(String(sessionID || ""), String(swarmId || "")))
 }
 
-export function hasActiveWaiter(sessionID: string, swarmId: string): boolean {
-  return activeWaiters.has(waiterKey(String(sessionID || ""), String(swarmId || "")))
-}
-
 /**
  * Format a post for injection into a wake. Post text is member-supplied, so
  * the header says so and the body is fenced and capped at 4000 chars. The
@@ -163,7 +138,7 @@ export function hasActiveWaiter(sessionID: string, swarmId: string): boolean {
  */
 export function formatWakeText(
   post: any,
-  targetName: string | any,
+  targetName: string,
   swarmId?: string,
   generation?: number | string,
 ): string {
@@ -176,13 +151,8 @@ export function formatWakeText(
   for (const run of body.match(/`+/g) || []) maxRun = Math.max(maxRun, run.length)
   const fence = "`".repeat(Math.max(3, maxRun + 1))
   const sid = String(swarmId || post?.swarmId || "")
-  const targetObj = targetName && typeof targetName === "object" ? targetName : undefined
-  const tName =
-    typeof targetName === "string" && targetName
-      ? targetName
-      : String(targetObj?.name || targetObj?.targetName || "member")
-  const genValue = generation ?? targetObj?.generation
-  const gen = genValue === undefined || genValue === null || genValue === "" ? "" : `/${genValue}`
+  const tName = targetName || "member"
+  const gen = generation === undefined || generation === null || generation === "" ? "" : `/${generation}`
   const wakeIdLine = sid
     ? `wakeId:${sid}/${seq}/${tName}${gen}`
     : `wakeId:${seq}/${tName}${gen}`
@@ -218,8 +188,7 @@ function errorText(e: any): string {
   return e instanceof Error ? e.message : String(e ?? "")
 }
 
-// Wake delivery routes by target role and always uses "steer" delivery on
-// both the synthetic and prompt paths. Coordinator targets keep the
+// Wake delivery always uses "steer". Coordinator targets keep the
 // synthetic-first path: the model reads it as input, it is stored with type
 // "synthetic" instead of "user", and it starts an idle agent (verified live:
 // a synthetic-only wake restarted an idle swarm worker, which then posted to
@@ -230,17 +199,10 @@ async function sendWakeRaw(
   ctx: any,
   sessionID: string,
   text: string,
-  route: string,
   isCoordinator: boolean,
 ): Promise<void> {
   const delivery = "steer"
-  const useSynthetic =
-    route === "synthetic-first" || (route === "role" && isCoordinator)
-  if (route === "prompt") {
-    await ctx.session.prompt({ sessionID, text, delivery } as any)
-    return
-  }
-  if (useSynthetic && typeof ctx?.session?.synthetic === "function") {
+  if (isCoordinator && typeof ctx?.session?.synthetic === "function") {
     await ctx.session.synthetic({ sessionID, text, delivery } as any)
     return
   }
@@ -298,12 +260,8 @@ async function enqueuePendingWake(ctx: any, swarmId: string, entry: any): Promis
 }
 
 /**
- * Hardened wake dispatch. Accepts any of
- * dispatchWake(ctx, { swarmId, targetName, sessionID, generation, text, seq, kind }),
- * dispatchWake(ctx, swarmId, { targetName, sessionID, generation, text, seq, kind }), or
- * dispatchWake(ctx, swarmId, target, payload) where target and payload carry
- * name/sessionID/generation (payload wins). A grouped opts.target object and
- * opts.name are also honored as targetName fallbacks.
+ * Hardened wake dispatch: dispatchWake(ctx, { swarmId, targetName, sessionID,
+ * generation, text, seq, kind }).
  * Brief wakes pass kind "brief" with the full brief text already formatted as
  * the body. Post wakes pass kind "post"; on retry the text is reconstructed
  * from the board by seq, so post entries carry no text in the outbox.
@@ -317,7 +275,7 @@ async function enqueuePendingWake(ctx: any, swarmId: string, entry: any): Promis
  * A post-kind wake for a session with an active waiter (registerActiveWaiter)
  * is skipped only when the post matches the waiter filter (mentions target or
  * all, and sender in filter.from when set; sender/mentions come from
- * opts.postFrom/postMentions, opts.post, or a board lookup by seq) and returns
+ * opts.post, or a board lookup by seq) and returns
  * { delivered: true, coalesced: true, suppressed: true, reason: "active-waiter",
  * status: "suppressed" }; non-matching posts dispatch normally. Brief wakes
  * are not suppressed.
@@ -326,30 +284,15 @@ async function enqueuePendingWake(ctx: any, swarmId: string, entry: any): Promis
  */
 export async function dispatchWake(
   ctx: any,
-  swarmIdOrOpts: any,
-  maybeTargetOrOpts?: any,
-  maybePayload?: any,
+  opts: DispatchWakeOptions,
 ): Promise<DispatchWakeResult> {
-  let opts: DispatchWakeOptions
-  if (typeof swarmIdOrOpts === "string") {
-    // dispatchWake(ctx, swarmId, opts) and dispatchWake(ctx, swarmId, target, payload)
-    const targetPart =
-      maybeTargetOrOpts && typeof maybeTargetOrOpts === "object" ? maybeTargetOrOpts : {}
-    const payloadPart = maybePayload && typeof maybePayload === "object" ? maybePayload : {}
-    opts = { ...targetPart, ...payloadPart, swarmId: swarmIdOrOpts } as DispatchWakeOptions
-  } else {
-    opts = (swarmIdOrOpts || {}) as DispatchWakeOptions
-  }
-  const groupedTarget: any =
-    opts.target && typeof opts.target === "object" ? opts.target : {}
-  const swarmId = String(opts.swarmId || "")
-  let targetName = String(
-    opts.targetName || opts.name || groupedTarget.name || groupedTarget.targetName || "",
-  )
+  opts = (opts || {}) as DispatchWakeOptions
+  const swarmId = String(opts?.swarmId || "")
+  let targetName = String(opts?.targetName || "")
     .trim()
     .replace(/^@/, "")
-  const sessionID = String(opts.sessionID || groupedTarget.sessionID || "")
-  const generationRaw = opts.generation ?? groupedTarget.generation
+  const sessionID = String(opts?.sessionID || "")
+  const generationRaw = opts?.generation
   const generation =
     generationRaw === undefined || generationRaw === null ? undefined : Number(generationRaw) || 0
   const seq = Number(opts.seq || 0) || 0
@@ -458,16 +401,12 @@ export async function dispatchWake(
     if (kind === "post" && seq > 0) {
       const waiter = activeWaiters.get(waiterKey(sessionID, swarmId))
       if (waiter && (waiter.startSeq === undefined || waiter.startSeq < seq)) {
-        let postFrom: string | undefined = opts.postFrom
-          ? cleanWaiterName(opts.postFrom)
-          : opts.post?.from
-            ? cleanWaiterName(opts.post.from)
-            : undefined
-        let postMentions: any[] | undefined = Array.isArray(opts.postMentions)
-          ? opts.postMentions
-          : Array.isArray(opts.post?.mentions)
-            ? opts.post.mentions
-            : undefined
+        let postFrom: string | undefined = opts.post?.from
+          ? cleanWaiterName(opts.post.from)
+          : undefined
+        let postMentions: any[] | undefined = Array.isArray(opts.post?.mentions)
+          ? opts.post.mentions
+          : undefined
         if (waiter.fromFilter !== undefined && postFrom === undefined) {
           const loaded = await loadBoardPost()
           if (loaded) {
@@ -498,9 +437,8 @@ export async function dispatchWake(
     }
   }
 
-  const route = String(opts.route || "role")
   try {
-    await withWakeTimeout(sendWakeRaw(ctx, sessionID, text, route, isCoordinator))
+    await withWakeTimeout(sendWakeRaw(ctx, sessionID, text, isCoordinator))
   } catch (e) {
     if (swarmId && opts.enqueueOnFailure !== false) {
       const entry: Record<string, any> = {
@@ -511,7 +449,7 @@ export async function dispatchWake(
         generation: generation ?? 0,
         kind,
         swarmId,
-        attempts: Number(opts.attempts || 1) || 1,
+        attempts: 1,
         lastAttemptAt: Date.now(),
       }
       if (kind !== "post") entry.text = text

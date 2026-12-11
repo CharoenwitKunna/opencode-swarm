@@ -9,7 +9,7 @@ import { promises as fs } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
-export function defaultStateRoot(): string {
+function defaultStateRoot(): string {
   return join(homedir(), ".config", "opencode", "swarms")
 }
 const DEFAULT_STALL_MS = 300000
@@ -49,7 +49,7 @@ export function swarmDir(ctx: any, id: string): string {
   return join(config(ctx).stateRoot, projectHash(ctx), id)
 }
 
-export function slugify(input: unknown): string {
+function slugify(input: unknown): string {
   const raw = String(input ?? "")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
@@ -106,7 +106,7 @@ export async function writeState(ctx: any, id: string, state: any): Promise<void
   await ctx.storage.set(`swarm/${id}/state`, state)
 }
 
-export function postKey(id: string, seq: number): string {
+function postKey(id: string, seq: number): string {
   return `swarm/${id}/post/${String(Math.floor(Number(seq) || 0)).padStart(10, "0")}`
 }
 
@@ -116,7 +116,7 @@ export function boardMax(state: any): number {
   return Number.isFinite(lastSeq) && lastSeq > 0 ? Math.floor(lastSeq) : 0
 }
 
-async function storageRemove(ctx: any, key: string): Promise<void> {
+export async function storageRemove(ctx: any, key: string): Promise<void> {
   if (typeof ctx?.storage?.remove === "function") await ctx.storage.remove(key)
   else if (typeof ctx?.storage?.delete === "function") await ctx.storage.delete(key)
   else await ctx.storage.set(key, null)
@@ -133,7 +133,7 @@ function scanNext(result: any, after: any): any {
   return next
 }
 
-async function scanAll(ctx: any, prefix: string): Promise<any[]> {
+export async function scanAll(ctx: any, prefix: string, opts?: { onError?: () => void }): Promise<any[]> {
   const out: any[] = []
   let after: any = undefined
   let guard = 0
@@ -144,6 +144,7 @@ async function scanAll(ctx: any, prefix: string): Promise<any[]> {
     try {
       result = await ctx.storage.scan(args)
     } catch {
+      opts?.onError?.()
       break
     }
     for (const entry of scanEntries(result)) out.push(entry)
@@ -447,6 +448,36 @@ export function boardMaxOf(board: any[]): number {
   return max
 }
 
+export function lastWakeSeqOf(state: any, memberName: string, sessionID: string): number {
+  const lastWakes = state?.lastWakes
+  if (!lastWakes || typeof lastWakes !== "object") return 0
+  for (const candidate of [memberName, sessionID]) {
+    if (!candidate) continue
+    const value = lastWakes[candidate]
+    if (value === undefined || value === null) continue
+    if (typeof value === "object") {
+      return Number(value.seq ?? value.lastWakeSeq ?? value.wakeSeq ?? 0) || 0
+    }
+    return Number(value) || 0
+  }
+  return 0
+}
+
+export function effectiveStartSeq(state: any, sessionID: string, memberName?: string, maxSeq?: number): number {
+  return Math.max(cursorOf(state, sessionID, maxSeq), lastWakeSeqOf(state, memberName || "", sessionID))
+}
+
+export function derivedMemberState(member: any, nowMs: number, stallMs: number): string {
+  const storedStatus = String(member?.status || "")
+  if (member?.killed || storedStatus === "killed") return "killed"
+  if (storedStatus === "done" || storedStatus === "failed" || storedStatus === "pending") return storedStatus
+  const lastSeenMs = timeMsOf(member?.lastSeenAt)
+  const age = lastSeenMs ? Math.max(0, nowMs - lastSeenMs) : Number.POSITIVE_INFINITY
+  if (age >= stallMs) return "blocked"
+  if (age < 60000) return "working"
+  return "idle"
+}
+
 export function timeMsOf(value: unknown): number {
   if (typeof value === "number" && Number.isFinite(value)) return value
   if (typeof value === "string" && value.trim()) {
@@ -547,40 +578,17 @@ async function writeExportFile(
   return { path, markdown }
 }
 
-export async function exportSnapshot(
-  ctx: any,
-  id: string,
-  opts?: { coordinatorSessionID?: string; state?: any; board?: any[] },
-): Promise<{ path: string; markdown: string }> {
-  if (opts?.state && typeof opts.state === "object") {
-    if (
-      opts.coordinatorSessionID !== undefined &&
-      String(opts.coordinatorSessionID || "") !== String(opts.state.coordinatorSessionID || "")
-    ) {
-      throw new Error(`swarm.export error: coordinator only; caller is not the coordinator of ${id}.`)
-    }
-    const board = Array.isArray(opts.board) ? opts.board : await readBoard(ctx, id, opts.state)
-    return writeExportFile(ctx, id, opts.state, board)
-  }
+export async function exportSnapshot(ctx: any, id: string): Promise<{ path: string; markdown: string }> {
   return withQueue(id, async () => {
     const state = await readState(ctx, id)
-    if (
-      opts?.coordinatorSessionID !== undefined &&
-      String(opts.coordinatorSessionID || "") !== String(state.coordinatorSessionID || "")
-    ) {
-      throw new Error(`swarm.export error: coordinator only; caller is not the coordinator of ${id}.`)
-    }
     const board = await readBoard(ctx, id, state)
     return writeExportFile(ctx, id, state, board)
   })
 }
 
-export async function finalizeClose(ctx: any, id: string, stateOrNow?: any): Promise<boolean> {
-  let now = Date.now()
-  let state: any
-  if (typeof stateOrNow === "number" && Number.isFinite(stateOrNow)) now = stateOrNow
-  else if (stateOrNow && typeof stateOrNow === "object") state = stateOrNow
-  if (!state) state = await readState(ctx, id)
+export async function finalizeClose(ctx: any, id: string, state?: any): Promise<boolean> {
+  const now = Date.now()
+  if (!state || typeof state !== "object") state = await readState(ctx, id)
   if (state?.status !== "closing") return false
   const graceRaw = state.graceUntil ?? state.closeGraceUntil ?? state.closingUntil ?? state.graceEndsAt ?? 0
   const graceUntil = timeMsOf(graceRaw)
@@ -591,26 +599,4 @@ export async function finalizeClose(ctx: any, id: string, stateOrNow?: any): Pro
   }
   await writeState(ctx, id, state)
   return true
-}
-
-export async function writeExportSnapshot(
-  ctx: any,
-  id: string,
-  opts?: { coordinatorSessionID?: string },
-): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
-  return withQueue(id, async () => {
-    const state = await readState(ctx, id)
-    if (
-      opts?.coordinatorSessionID !== undefined &&
-      String(opts.coordinatorSessionID || "") !== String(state.coordinatorSessionID || "")
-    ) {
-      return {
-        ok: false as const,
-        error: `swarm.export error: coordinator only; caller is not the coordinator of ${id}.`,
-      }
-    }
-    const board = await readBoard(ctx, id, state)
-    const { path } = await writeExportFile(ctx, id, state, board)
-    return { ok: true as const, path }
-  })
 }

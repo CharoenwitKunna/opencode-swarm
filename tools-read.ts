@@ -3,9 +3,9 @@
  * and export registrations.
  */
 
-import { boardMaxOf, config, cursorOf, exportSnapshot, memberBySession, projectHash, readBoard, readState, redactSessionID, swarmDir, timeMsOf, withQueue, writeState } from "./store.ts"
-import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, textResult, TOOL_OPTIONS } from "./tools-shared.ts"
-import { senderName } from "./wake.ts"
+import { boardMax, boardMaxOf, config, cursorOf, derivedMemberState, effectiveStartSeq, exportSnapshot, lastWakeSeqOf, projectHash, readBoard, readState, redactSessionID, scanAll, senderName, swarmDir, timeMsOf, withQueue, writeState } from "./store.ts"
+import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, TOOL_OPTIONS } from "./tools-shared.ts"
+import { registerActiveWaiter, unregisterActiveWaiter } from "./wake.ts"
 
 function normalizeFromList(inputFrom: any): string[] {
   const rawList: any[] = Array.isArray(inputFrom) ? inputFrom : typeof inputFrom === "string" && inputFrom ? [inputFrom] : []
@@ -45,72 +45,6 @@ function countCollection(value: any): number {
   return 0
 }
 
-function lastWakeSeqOf(state: any, memberName: string, memberObj: any): number {
-  const lastWakes = state?.lastWakes
-  if (!lastWakes || typeof lastWakes !== "object") return 0
-  for (const candidate of [memberName, String(memberObj?.sessionID || "")]) {
-    if (!candidate) continue
-    const value = lastWakes[candidate]
-    if (value === undefined || value === null) continue
-    if (typeof value === "object") {
-      return Number(value.seq ?? value.lastWakeSeq ?? value.wakeSeq ?? 0) || 0
-    }
-    return Number(value) || 0
-  }
-  return 0
-}
-
-async function wakeRegistryFn(names: string[]): Promise<((...args: any[]) => any) | undefined> {
-  try {
-    const wakeMod: any = await import("./wake.ts")
-    for (const name of names) {
-      if (typeof wakeMod[name] === "function") return wakeMod[name]
-    }
-  } catch {}
-  return undefined
-}
-
-async function registerActiveWaiterBestEffort(
-  sessionID: string,
-  swarmId: string,
-  startSeq: number,
-  startedAt: number,
-  fromList: string[],
-): Promise<boolean> {
-  const fn = await wakeRegistryFn(["registerActiveWaiter", "registerWaiter", "addActiveWaiter"])
-  if (!fn) return false
-  const filter = fromList.length ? { from: [...fromList] } : undefined
-  try {
-    await fn(sessionID, swarmId, startSeq, filter)
-    return true
-  } catch {}
-  try {
-    await fn({ sessionID, swarmId, startSeq, startedAt, seq: startSeq, after: startSeq, filter, from: [...fromList] })
-    return true
-  } catch {}
-  try {
-    await fn(swarmId, sessionID)
-    return true
-  } catch {}
-  return false
-}
-
-async function unregisterActiveWaiterBestEffort(sessionID: string, swarmId: string): Promise<void> {
-  const fn = await wakeRegistryFn(["unregisterActiveWaiter", "unregisterWaiter", "removeActiveWaiter"])
-  if (!fn) return
-  try {
-    const removed = await fn(sessionID, swarmId)
-    if (removed !== false) return
-  } catch {}
-  try {
-    const removed = await fn({ sessionID, swarmId })
-    if (removed !== false) return
-  } catch {}
-  try {
-    await fn(swarmId, sessionID)
-  } catch {}
-}
-
 export function registerReadTools(ctx: any, editor: any): void {
   editor.add({
     name: "board_read",
@@ -148,7 +82,7 @@ export function registerReadTools(ctx: any, editor: any): void {
         const containsFilter = typeof input.contains === "string" ? input.contains : ""
         const outcome: any = await withQueue(swarmId, async () => {
           const state = await readState(ctx, swarmId)
-          const stateLastSeq = Math.max(0, Math.floor(Number(state.lastSeq || 0) || 0))
+          const stateLastSeq = boardMax(state)
           const callerName = senderName(state, sender)
           if (!callerName) {
             return {
@@ -257,14 +191,17 @@ export function registerReadTools(ctx: any, editor: any): void {
             `swarm.wait_until_mention error: ${redactSessionID(caller)} is not the coordinator or a live member of ${swarmId}.`,
           )
         }
-        latestSeq = Math.max(0, Math.floor(Number(state.lastSeq || 0) || 0))
+        latestSeq = boardMax(state)
         const startSeq = afterGiven
           ? Math.max(0, afterVal)
-          : Math.max(cursorOf(state, caller, latestSeq), lastWakeSeqOf(state, callerName, { sessionID: caller }))
-        registered = await registerActiveWaiterBestEffort(caller, swarmId, startSeq, started, fromList)
+          : effectiveStartSeq(state, caller, callerName, latestSeq)
+        try {
+          registerActiveWaiter(caller, swarmId, startSeq, fromList.length ? { from: [...fromList] } : undefined)
+          registered = true
+        } catch {}
         while (true) {
           const board = await readBoard(ctx, swarmId, state, startSeq).catch(() => [] as any[])
-          latestSeq = Math.max(latestSeq, Math.max(0, Math.floor(Number(state.lastSeq || 0) || 0)), boardMaxOf(board))
+          latestSeq = Math.max(latestSeq, boardMax(state), boardMaxOf(board))
           const matches = board.filter((p: any) => {
             if (Number(p.seq) <= startSeq) return false
             const mentions = Array.isArray(p.mentions)
@@ -329,7 +266,7 @@ export function registerReadTools(ctx: any, editor: any): void {
       } catch (e) {
         return errFrom(e, "swarm.wait_until_mention error: ")
       } finally {
-        if (registered) await unregisterActiveWaiterBestEffort(caller, swarmId)
+        if (registered) unregisterActiveWaiter(caller, swarmId)
       }
     },
   })
@@ -359,30 +296,17 @@ export function registerReadTools(ctx: any, editor: any): void {
             `swarm.status error: ${redactSessionID(caller)} is not the coordinator or a live member of ${String(input.swarmId || "")}.`,
           )
         }
-        const boardMax = Number(state.lastSeq || 0) || 0
-        const lastSeq = Number(state.lastSeq || 0)
+        const boardMaxValue = boardMax(state)
+        const lastSeq = boardMaxValue
         const stallMs = config(ctx).stallMs
         const now = Date.now()
         const members: Record<string, any> = {}
         for (const [memberName, memberValue] of Object.entries(state.members ?? {})) {
           const memberObj = (memberValue ?? {}) as any
-          const effectiveCursor = cursorOf(state, String(memberObj.sessionID || ""), boardMax)
+          const effectiveCursor = cursorOf(state, String(memberObj.sessionID || ""), boardMaxValue)
           const lastSeenMs = timeMsOf(memberObj.lastSeenAt)
           const storedStatus = String(memberObj.status || "")
-          let derived: string
-          if (memberObj.killed || storedStatus === "killed") derived = "killed"
-          else if (
-            storedStatus === "done" ||
-            storedStatus === "failed" ||
-            storedStatus === "pending"
-          ) {
-            derived = storedStatus
-          } else {
-            const age = lastSeenMs ? Math.max(0, now - lastSeenMs) : Number.POSITIVE_INFINITY
-            if (age >= stallMs) derived = "blocked"
-            else if (age < 60000) derived = "working"
-            else derived = "idle"
-          }
+          const derived = derivedMemberState(memberObj, now, stallMs)
           members[memberName] = {
             sessionID: redactSessionID(memberObj.sessionID || ""),
             owner: redactSessionID(memberObj.owner || ""),
@@ -395,10 +319,10 @@ export function registerReadTools(ctx: any, editor: any): void {
             killed: !!memberObj.killed,
             cursor: effectiveCursor,
             effectiveCursor,
-            unread: Math.max(0, boardMax - effectiveCursor),
+            unread: Math.max(0, boardMaxValue - effectiveCursor),
             lastSeenAt: lastSeenMs ? new Date(lastSeenMs).toISOString() : null,
             lastPostSeq: Number(memberObj.lastPostSeq || 0),
-            lastWakeSeq: lastWakeSeqOf(state, memberName, memberObj),
+            lastWakeSeq: lastWakeSeqOf(state, memberName, String(memberObj.sessionID || "")),
             modelApplied: !!memberObj.modelApplied,
             modelError: String(memberObj.modelError || ""),
           }
@@ -413,9 +337,9 @@ export function registerReadTools(ctx: any, editor: any): void {
               members,
               lastSeq,
               lastPostAt: state.lastPostAt ? new Date(Number(state.lastPostAt)).toISOString() : null,
-              boardMax,
-              seqMismatch: boardMax !== lastSeq,
-              coordinatorCursor: cursorOf(state, String(state.coordinatorSessionID || ""), boardMax),
+              boardMax: boardMaxValue,
+              seqMismatch: boardMaxValue !== lastSeq,
+              coordinatorCursor: cursorOf(state, String(state.coordinatorSessionID || ""), boardMaxValue),
               pendingWakes: countCollection(state.pendingWakes),
               wakeFailures: countCollection(state.wakeFailures),
               stateDir: swarmDir(ctx, input.swarmId),
@@ -450,57 +374,43 @@ export function registerReadTools(ctx: any, editor: any): void {
         const out: Array<Record<string, any>> = []
         const seenIds = new Set<string>()
         let truncated = false
-        let after: any = undefined
-        let guard = 0
-        while (guard++ < 1000) {
-          const args: Record<string, any> = { prefix: "swarm/", limit: 100 }
-          if (after !== undefined) args.after = after
-          let result: any
-          try {
-            result = await ctx.storage.scan(args)
-          } catch {
+        const entries = await scanAll(ctx, "swarm/", {
+          onError: () => {
             truncated = true
-            break
-          }
-          const entries: any[] = Array.isArray(result) ? result : (result?.entries ?? result?.items ?? [])
-          for (const entry of entries) {
-            const key = typeof entry?.key === "string" ? entry.key : ""
-            if (!key.endsWith("/state")) continue
-            const parsedId = key.slice("swarm/".length, -"/state".length)
-            let state: any =
-              entry?.value && typeof entry.value === "object" && ("status" in entry.value || "members" in entry.value)
-                ? entry.value
-                : entry?.state && typeof entry.state === "object"
-                  ? entry.state
-                  : null
-            if (!state) {
-              try {
-                state = await readState(ctx, parsedId)
-              } catch {
-                continue
-              }
+          },
+        })
+        for (const entry of entries) {
+          const key = typeof entry?.key === "string" ? entry.key : ""
+          if (!key.endsWith("/state")) continue
+          const parsedId = key.slice("swarm/".length, -"/state".length)
+          let state: any =
+            entry?.value && typeof entry.value === "object" && ("status" in entry.value || "members" in entry.value)
+              ? entry.value
+              : entry?.state && typeof entry.state === "object"
+                ? entry.state
+                : null
+          if (!state) {
+            try {
+              state = await readState(ctx, parsedId)
+            } catch {
+              continue
             }
-            if (state.projectHash && state.projectHash !== thisHash) continue
-            if (wantedStatus && state.status !== wantedStatus) continue
-            const entryId = String(state.id || parsedId)
-            if (seenIds.has(entryId)) continue
-            seenIds.add(entryId)
-            out.push({
-              id: entryId,
-              status: state.status || "",
-              createdAt: state.createdAt || "",
-              lastSeq: Number(state.lastSeq || 0),
-              members: Object.keys(state.members ?? {}),
-              title: state.title || "",
-            })
           }
-          let next: any = result?.next ?? result?.cursor ?? result?.nextCursor ?? result?.after
-          if (next && typeof next === "object") next = next.after ?? next.cursor ?? next.next ?? undefined
-          if (!next || next === after) break
-          after = next
+          if (state.projectHash && state.projectHash !== thisHash) continue
+          if (wantedStatus && state.status !== wantedStatus) continue
+          const entryId = String(state.id || parsedId)
+          if (seenIds.has(entryId)) continue
+          seenIds.add(entryId)
+          out.push({
+            id: entryId,
+            status: state.status || "",
+            createdAt: state.createdAt || "",
+            lastSeq: Number(state.lastSeq || 0),
+            members: Object.keys(state.members ?? {}),
+            title: state.title || "",
+          })
         }
-        if (truncated) return okResult({ swarms: out, entries: out, truncated: true })
-        return okResult({ swarms: out, entries: out, truncated: false })
+        return okResult({ swarms: out, entries: out, truncated })
       } catch (e) {
         return errFrom(e, "swarm.list error: ")
       }
