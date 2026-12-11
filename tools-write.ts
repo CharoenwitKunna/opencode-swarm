@@ -101,7 +101,7 @@ function parseDispatchResult(raw: any): DispatchResult {
 export function registerWriteTools(ctx: any, editor: any): void {
   editor.add({
     name: "create",
-    description: "Initialize a new swarm board and return its id. Optional name sets the title and slug. Depth cap: a caller who coordinates or is a live member of an existing swarm creates one level deeper; depth above 1 is rejected.",
+    description: "Initialize a new swarm board and return its id. Optional name sets the title and slug. Depth: a primary caller found in no swarm creates depth 0; a live member of an existing swarm creates depth+1; depth above 1 is rejected.",
     input: {
       type: "object",
       properties: { name: { type: "string" } },
