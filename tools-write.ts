@@ -7,7 +7,7 @@ import { promises as fs } from "node:fs"
 import { join } from "node:path"
 import { workerBrief } from "./protocol.ts"
 import { boardMaxOf, config, cursorOf, initSwarm, isLiveMember, memberBySession, mirrorPost, newId, readBoard, readState, splitModel, swarmDir, truncateTitle, withQueue, writeBoard, writeExportSnapshot, writeState } from "./store.ts"
-import { parseMentions, resolveTarget, senderName, wake, wakePostTargets } from "./wake.ts"
+import { parseMentions, resolveTarget, senderName, wakeMember, wakePostTargets } from "./wake.ts"
 import { assertPermission, msg, textResult, TOOL_OPTIONS } from "./tools-shared.ts"
 
 function rosterOf(state: any): string[] {
@@ -368,7 +368,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
         let briefDelivered = true
         let briefError = ""
         try {
-          await wake(
+          await wakeMember(
             ctx,
             sessionID,
             `${workerBrief(swarmId, name, brief, finalize.roster)} wakeId:${swarmId}/brief/${name}/${finalize.generation}`,
@@ -432,7 +432,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
         let briefDelivered = true
         let briefError = ""
         try {
-          await wake(
+          await wakeMember(
             ctx,
             sessionID,
             `${workerBrief(swarmId, name, String(member.brief || "").slice(0, 20000), rosterOf(state))} wakeId:${swarmId}/brief/${name}/${Number(member.generation || 0) || 0}`,

@@ -3,7 +3,7 @@
  */
 
 import { config, isLiveMember, readState, timeMsOf, withQueue, writeState } from "./store.ts"
-import { wake } from "./wake.ts"
+import { wakeRouted } from "./wake.ts"
 
 const WATCHDOG_MS = 15000
 let sweepInFlight = false
@@ -99,7 +99,12 @@ export async function sweep(ctx: any, stallMs: number): Promise<void> {
         `Call swarm_status, identify the stalled member, and post one nudge. Do not do technical work. ` +
         `wakeId:${id}/watchdog/${outcome.target.name}/${outcome.target.generation}`
       try {
-        await wake(ctx, outcome.target.sessionID, wakeText)
+        await wakeRouted(
+          ctx,
+          outcome.target.sessionID,
+          wakeText,
+          outcome.target.name === "coordinator",
+        )
       } catch {
         // Failed wake: leave lastNudgeAt unstamped so the next sweep retries.
         continue
