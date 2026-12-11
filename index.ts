@@ -3,9 +3,7 @@
  *
  * Registers a native /swarm command and a namespaced, Code-Mode enabled tool
  * set (swarm_post, swarm_board_read, ...). Mentions are parsed by the plugin,
- * not left to the model: a post wakes every mentioned live member with a
- * queued synthetic message so the mention lands after that member's current
- * work without appearing as a user turn in its transcript.
+ * not left to the model: a post steers every mentioned live member.
  *
  * State lives in ctx.storage under swarm/<id>/state and swarm/<id>/board.
  * A readable JSONL mirror is written under stateRoot/<projectHash>/<id>/.

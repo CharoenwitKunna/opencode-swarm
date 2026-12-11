@@ -211,7 +211,6 @@ export async function sweep(ctx: any, stallMs: number): Promise<void> {
             seq: 0,
             kind: "watchdog",
             text: wakeText,
-            urgent: true,
           })
         } catch {
           nudgeResult = { delivered: false }

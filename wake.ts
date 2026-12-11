@@ -24,7 +24,7 @@ export interface DispatchWakeOptions {
   swarmId?: string
   targetName?: string
   name?: string
-  /** Nested target object used by some callers: { name, sessionID, generation }. */
+  /** Grouped target object used by some callers: { name, sessionID, generation }. */
   target?: any
   sessionID: string
   generation?: number
@@ -38,8 +38,6 @@ export interface DispatchWakeOptions {
   postMentions?: string[]
   /** Optional full post object { seq, from, mentions, text } for active-waiter filter checks. */
   post?: any
-  /** When true, deliver with "steer" instead of "queue" on both synthetic and prompt paths. Default false. */
-  urgent?: boolean
   /** Internal: attempts value stored on the outbox entry when enqueued. */
   attempts?: number
   /** Internal: set false when the caller (watchdog retry) owns the outbox entry. */
@@ -218,25 +216,22 @@ function errorText(e: any): string {
   return e instanceof Error ? e.message : String(e ?? "")
 }
 
-// Wake delivery routes by target role. Coordinator targets keep the
+// Wake delivery routes by target role and always uses "steer" delivery on
+// both the synthetic and prompt paths. Coordinator targets keep the
 // synthetic-first path: the model reads it as input, it is stored with type
 // "synthetic" instead of "user", and it starts an idle agent (verified live:
 // a synthetic-only wake restarted an idle swarm worker, which then posted to
-// the board). Member targets get a normal queued prompt instead, so the wake
-// appears as a regular user message in that member session. Delivery stays
-// "queue" on both paths so a busy target finishes its current work before the
-// wake lands, unless opts.urgent switches delivery to "steer" on both paths.
-// The synthetic path falls back to a queued prompt only when
-// synthetic is not a function.
+// the board). Member targets get a normal prompt instead, so the wake
+// appears as a regular user message in that member session. The synthetic
+// path falls back to a prompt only when synthetic is not a function.
 async function sendWakeRaw(
   ctx: any,
   sessionID: string,
   text: string,
   route: string,
   isCoordinator: boolean,
-  urgent: boolean,
 ): Promise<void> {
-  const delivery = urgent ? "steer" : "queue"
+  const delivery = "steer"
   const useSynthetic =
     route === "synthetic-first" || (route === "role" && isCoordinator)
   if (route === "prompt") {
@@ -272,6 +267,7 @@ async function recordLastWake(
   seq: number,
   wakeId: string,
 ): Promise<void> {
+  if (!(Number(seq) > 0)) return
   await withQueue(swarmId, async () => {
     const fresh = await readState(ctx, swarmId)
     if (!fresh || typeof fresh !== "object") return
@@ -304,7 +300,7 @@ async function enqueuePendingWake(ctx: any, swarmId: string, entry: any): Promis
  * dispatchWake(ctx, { swarmId, targetName, sessionID, generation, text, seq, kind }),
  * dispatchWake(ctx, swarmId, { targetName, sessionID, generation, text, seq, kind }), or
  * dispatchWake(ctx, swarmId, target, payload) where target and payload carry
- * name/sessionID/generation (payload wins). A nested opts.target object and
+ * name/sessionID/generation (payload wins). A grouped opts.target object and
  * opts.name are also honored as targetName fallbacks.
  * Brief wakes pass kind "brief" with the full brief text already formatted as
  * the body. Post wakes pass kind "post"; on retry the text is reconstructed
@@ -342,16 +338,16 @@ export async function dispatchWake(
   } else {
     opts = (swarmIdOrOpts || {}) as DispatchWakeOptions
   }
-  const nestedTarget: any =
+  const groupedTarget: any =
     opts.target && typeof opts.target === "object" ? opts.target : {}
   const swarmId = String(opts.swarmId || "")
   let targetName = String(
-    opts.targetName || opts.name || nestedTarget.name || nestedTarget.targetName || "",
+    opts.targetName || opts.name || groupedTarget.name || groupedTarget.targetName || "",
   )
     .trim()
     .replace(/^@/, "")
-  const sessionID = String(opts.sessionID || nestedTarget.sessionID || "")
-  const generationRaw = opts.generation ?? nestedTarget.generation
+  const sessionID = String(opts.sessionID || groupedTarget.sessionID || "")
+  const generationRaw = opts.generation ?? groupedTarget.generation
   const generation =
     generationRaw === undefined || generationRaw === null ? undefined : Number(generationRaw) || 0
   const seq = Number(opts.seq || 0) || 0
@@ -498,7 +494,7 @@ export async function dispatchWake(
 
   const route = String(opts.route || "role")
   try {
-    await withWakeTimeout(sendWakeRaw(ctx, sessionID, text, route, isCoordinator, !!opts.urgent))
+    await withWakeTimeout(sendWakeRaw(ctx, sessionID, text, route, isCoordinator))
   } catch (e) {
     if (swarmId && opts.enqueueOnFailure !== false) {
       const entry: Record<string, any> = {
@@ -518,7 +514,7 @@ export async function dispatchWake(
     return { delivered: false, reason: "error", status: "failed", wakeId, error: errorText(e) }
   }
 
-  if (swarmId) {
+  if (swarmId && seq > 0) {
     await recordLastWake(ctx, swarmId, sessionID, seq, wakeId).catch(() => {})
   }
   return { delivered: true, status: "woken", wakeId }

@@ -7,7 +7,7 @@ import { execFile } from "node:child_process"
 import { isAbsolute, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
 import { boardMaxOf, config, cursorOf, exportSnapshot, memberBySession, projectHash, readBoard, readState, redactSessionID, swarmDir, timeMsOf, withQueue, writeState } from "./store.ts"
-import { assertPermission, msg, textResult, TOOL_OPTIONS } from "./tools-shared.ts"
+import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, textResult, TOOL_OPTIONS } from "./tools-shared.ts"
 import { senderName } from "./wake.ts"
 
 const execFileAsync = promisify(execFile)
@@ -120,14 +120,13 @@ export function registerReadTools(ctx: any, editor: any): void {
   editor.add({
     name: "board_read",
     description:
-      "Read swarm board posts after a sequence number and advance the caller's cursor. peek:true reads without persisting. countOnly:true returns {count, latest, unread, cursor} with no posts and never advances or persists the cursor. Optional from (array of sender names), mentionsMe and contains filters apply before limit; countOnly count is the filtered count, latest is overall, unread is unfiltered.",
+      "Read swarm board posts after a sequence number. Pure history read: never advances or persists the caller's cursor (effective start derives from lastWakeSeq and poster activity). countOnly:true returns {count, latest, unread, cursor} with no posts. Optional from (array of sender names), mentionsMe and contains filters apply before limit; countOnly count is the filtered count, latest is overall, unread is unfiltered.",
     input: {
       type: "object",
       properties: {
         swarmId: { type: "string" },
         after: { type: "number" },
         limit: { type: "number" },
-        peek: { type: "boolean" },
         countOnly: { type: "boolean" },
         from: { type: "array", items: { type: "string" } },
         mentionsMe: { type: "boolean" },
@@ -138,11 +137,14 @@ export function registerReadTools(ctx: any, editor: any): void {
     },
     options: TOOL_OPTIONS,
     async execute(input: any, context: any) {
-      await assertPermission(ctx, context, "swarm_board_read")
+      try {
+        await assertPermission(ctx, context, "swarm_board_read", [String(input?.swarmId || "")])
+      } catch (e) {
+        return errResult("unauthorized", `swarm.board_read error: ${msg(e)}`)
+      }
       try {
         const swarmId = String(input.swarmId || "")
         const sender = String(context?.sessionID || "")
-        const peek = input.peek === true
         const countOnly = input.countOnly === true
         const rawLimit = Number.isFinite(input.limit) ? Number(input.limit) : 200
         const limit = Math.min(1000, Math.max(1, Math.floor(rawLimit)))
@@ -159,7 +161,6 @@ export function registerReadTools(ctx: any, editor: any): void {
               error: `swarm.board_read error: ${sender} is not the coordinator or a live member of ${swarmId}.`,
             }
           }
-          const member = memberBySession(state, sender)
           const stored = cursorOf(state, sender, latest)
           if (countOnly) {
             const filteredAll = applyBoardFilters(board, {
@@ -181,28 +182,17 @@ export function registerReadTools(ctx: any, editor: any): void {
           })
           const posts = matching.slice(0, limit)
           const hasMore = matching.length > posts.length
-          const lastReturned = posts.length ? Math.max(...posts.map((p: any) => Number(p.seq))) : null
-          // An empty result never moves the cursor backwards, but a
-          // non-peek empty read still persists the clamped (repaired)
-          // cursor. A non-empty result never moves it backwards.
-          const computedCursor = lastReturned === null ? stored : Math.max(stored, lastReturned)
-          const cursor = peek ? stored : computedCursor
+          // Pure history read: the cursor is never advanced or persisted
+          // here. The effective start for waits derives from lastWakeSeq
+          // and poster activity instead.
+          const cursor = stored
           const unread = board.filter((p: any) => Number(p.seq) > cursor).length
-          if (!peek) {
-            state.cursors = state.cursors ?? {}
-            state.cursors[sender] = computedCursor
-            if (member) {
-              member.member.lastSeenAt = Date.now()
-              delete member.member.cursor
-            }
-            await writeState(ctx, swarmId, state)
-          }
           return { posts, hasMore, latest, after, cursor, unread }
         })
-        if (outcome?.error) return textResult(String(outcome.error))
-        return textResult(JSON.stringify(outcome, null, 2))
+        if (outcome?.error) return errResult(errorCodeFor(String(outcome.error)), String(outcome.error))
+        return okResult(outcome)
       } catch (e) {
-        return textResult(`swarm.board_read error: ${msg(e)}`)
+        return errFrom(e, "swarm.board_read error: ")
       }
     },
   })
@@ -225,7 +215,11 @@ export function registerReadTools(ctx: any, editor: any): void {
     },
     options: TOOL_OPTIONS,
     async execute(input: any, context: any) {
-      await assertPermission(ctx, context, "swarm_wait_until_mention")
+      try {
+        await assertPermission(ctx, context, "swarm_wait_until_mention", [String(input?.swarmId || "")])
+      } catch (e) {
+        return errResult("unauthorized", `swarm.wait_until_mention error: ${msg(e)}`)
+      }
       const swarmId = String(input.swarmId || "")
       const caller = String(context?.sessionID || "")
       const timeoutMs = Number.isFinite(input.timeoutMs)
@@ -247,11 +241,12 @@ export function registerReadTools(ctx: any, editor: any): void {
           state = await readState(ctx, swarmId)
           board = await readBoard(ctx, swarmId, state)
         } catch (e) {
-          return textResult(`swarm.wait_until_mention error: ${msg(e)}`)
+          return errFrom(e, "swarm.wait_until_mention error: ")
         }
         let callerName = senderName(state, caller)
         if (!callerName) {
-          return textResult(
+          return errResult(
+            "unauthorized",
             `swarm.wait_until_mention error: ${caller} is not the coordinator or a live member of ${swarmId}.`,
           )
         }
@@ -298,41 +293,34 @@ export function registerReadTools(ctx: any, editor: any): void {
                 await writeState(ctx, swarmId, fresh)
               })
             } catch {}
-            return textResult(
-              JSON.stringify({ posts, latestSeq, timedOut: false, aborted: false }, null, 2),
-            )
+            return okResult({ posts, latestSeq, timedOut: false, aborted: false })
           }
           const signal: any = context?.signal
           if (signal?.aborted || state?.status !== "open") {
-            return textResult(
-              JSON.stringify({ posts: [], latestSeq, timedOut: false, aborted: true }, null, 2),
-            )
+            return okResult({ posts: [], latestSeq, timedOut: false, aborted: true })
           }
           if (Date.now() - started >= timeoutMs) {
-            return textResult(
-              JSON.stringify({ posts: [], latestSeq, timedOut: true, aborted: false }, null, 2),
-            )
+            return okResult({ posts: [], latestSeq, timedOut: true, aborted: false })
           }
           await new Promise((resolvePromise) => setTimeout(resolvePromise, 250))
           try {
             state = await readState(ctx, swarmId)
             board = await readBoard(ctx, swarmId, state)
           } catch {
-            return textResult(
-              JSON.stringify({ posts: [], latestSeq, timedOut: false, aborted: true }, null, 2),
-            )
+            return okResult({ posts: [], latestSeq, timedOut: false, aborted: true })
           }
           latestSeq = boardMaxOf(board)
           const nextCallerName = senderName(state, caller)
           if (!nextCallerName) {
-            return textResult(
+            return errResult(
+              "unauthorized",
               `swarm.wait_until_mention error: ${caller} is not the coordinator or a live member of ${swarmId}.`,
             )
           }
           callerName = nextCallerName
         }
       } catch (e) {
-        return textResult(`swarm.wait_until_mention error: ${msg(e)}`)
+        return errFrom(e, "swarm.wait_until_mention error: ")
       } finally {
         if (registered) await unregisterActiveWaiterBestEffort(caller, swarmId)
       }
@@ -350,12 +338,17 @@ export function registerReadTools(ctx: any, editor: any): void {
     },
     options: TOOL_OPTIONS,
     async execute(input: any, context: any) {
-      await assertPermission(ctx, context, "swarm_status")
+      try {
+        await assertPermission(ctx, context, "swarm_status", [String(input?.swarmId || "")])
+      } catch (e) {
+        return errResult("unauthorized", `swarm.status error: ${msg(e)}`)
+      }
       try {
         const caller = String(context?.sessionID || "")
         const state = await readState(ctx, input.swarmId)
         if (!senderName(state, caller)) {
-          return textResult(
+          return errResult(
+            "unauthorized",
             `swarm.status error: ${caller} is not the coordinator or a live member of ${String(input.swarmId || "")}.`,
           )
         }
@@ -403,8 +396,7 @@ export function registerReadTools(ctx: any, editor: any): void {
             modelError: String(memberObj.modelError || ""),
           }
         }
-        return textResult(
-          JSON.stringify(
+        return okResult(
             {
               id: state.id,
               title: state.title || "",
@@ -421,12 +413,9 @@ export function registerReadTools(ctx: any, editor: any): void {
               wakeFailures: countCollection(state.wakeFailures),
               stateDir: swarmDir(ctx, input.swarmId),
             },
-            null,
-            2,
-          ),
         )
       } catch (e) {
-        return textResult(`swarm.status error: ${msg(e)}`)
+        return errFrom(e, "swarm.status error: ")
       }
     },
   })
@@ -441,12 +430,16 @@ export function registerReadTools(ctx: any, editor: any): void {
     },
     options: TOOL_OPTIONS,
     async execute(input: any, context: any) {
-      await assertPermission(ctx, context, "swarm_list")
+      try {
+        await assertPermission(ctx, context, "swarm_list")
+      } catch (e) {
+        return errResult("unauthorized", `swarm.list error: ${msg(e)}`)
+      }
       try {
         const wantedStatus = typeof input?.status === "string" && input.status ? input.status : ""
         const rawDir = typeof ctx?.location?.directory === "string" ? ctx.location.directory : ""
         const thisHash = projectHash(ctx)
-        if (!rawDir || !thisHash) return textResult("[]")
+        if (!rawDir || !thisHash) return okResult({ swarms: [], entries: [], truncated: false })
         const out: Array<Record<string, any>> = []
         const seenIds = new Set<string>()
         let truncated = false
@@ -499,10 +492,10 @@ export function registerReadTools(ctx: any, editor: any): void {
           if (!next || next === after) break
           after = next
         }
-        if (truncated) return textResult(JSON.stringify({ entries: out, truncated: true }, null, 2))
-        return textResult(JSON.stringify(out, null, 2))
+        if (truncated) return okResult({ swarms: out, entries: out, truncated: true })
+        return okResult({ swarms: out, entries: out, truncated: false })
       } catch (e) {
-        return textResult(`swarm.list error: ${msg(e)}`)
+        return errFrom(e, "swarm.list error: ")
       }
     },
   })
@@ -521,14 +514,18 @@ export function registerReadTools(ctx: any, editor: any): void {
     },
     options: TOOL_OPTIONS,
     async execute(input: any, context: any) {
-      await assertPermission(ctx, context, "swarm_merge_preview")
+      try {
+        await assertPermission(ctx, context, "swarm_merge_preview", [String(input?.repo || ".")])
+      } catch (e) {
+        return errResult("unauthorized", `swarm.merge_preview error: ${msg(e)}`)
+      }
       const rawRepo = typeof input?.repo === "string" ? input.repo : ""
       const rawBranch = typeof input?.branch === "string" ? input.branch : ""
       if (rawRepo.trim().startsWith("-")) {
-        return textResult(`swarm.merge_preview error: repo must not start with "-".`)
+        return errResult("invalid_input", `swarm.merge_preview error: repo must not start with "-".`)
       }
       if (rawBranch.trim().startsWith("-")) {
-        return textResult(`swarm.merge_preview error: branch must not start with "-".`)
+        return errResult("invalid_input", `swarm.merge_preview error: branch must not start with "-".`)
       }
       const baseDir =
         typeof ctx?.location?.directory === "string" && ctx.location.directory
@@ -541,7 +538,8 @@ export function registerReadTools(ctx: any, editor: any): void {
         relToBase === "" ||
         (relToBase !== ".." && !relToBase.startsWith(`..${sep}`) && !isAbsolute(relToBase))
       if (!insideBase) {
-        return textResult(
+        return errResult(
+          "invalid_input",
           `swarm.merge_preview error: repo "${repo}" is outside the project directory "${resolvedBase}".`,
         )
       }
@@ -572,7 +570,7 @@ export function registerReadTools(ctx: any, editor: any): void {
           )
         }
       }
-      return textResult(out.join("\n\n"))
+      return okResult({ repo, branch: rawBranch || null, output: out.join("\n\n") })
     },
   })
 
@@ -587,20 +585,25 @@ export function registerReadTools(ctx: any, editor: any): void {
     },
     options: TOOL_OPTIONS,
     async execute(input: any, context: any) {
-      await assertPermission(ctx, context, "swarm_export")
+      try {
+        await assertPermission(ctx, context, "swarm_export", [String(input?.swarmId || "")])
+      } catch (e) {
+        return errResult("unauthorized", `swarm.export error: ${msg(e)}`)
+      }
       try {
         const caller = String(context?.sessionID || "")
         const swarmId = String(input.swarmId || "")
         const state = await readState(ctx, swarmId)
         if (String(state.coordinatorSessionID || "") !== caller) {
-          return textResult(
+          return errResult(
+            "unauthorized",
             `swarm.export error: coordinator only; caller is not the coordinator of ${swarmId}.`,
           )
         }
         const snap = await exportSnapshot(ctx, swarmId)
-        return textResult(`Postmortem written to ${snap.path}`)
+        return okResult({ swarmId, path: snap.path })
       } catch (e) {
-        return textResult(`swarm.export error: ${msg(e)}`)
+        return errFrom(e, "swarm.export error: ")
       }
     },
   })
