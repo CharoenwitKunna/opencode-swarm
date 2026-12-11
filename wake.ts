@@ -1,7 +1,6 @@
 /**
- * Wake delivery for opencode-swarm: mention parsing, member resolution
- * re-exports, full-text post wake formatting, and hardened dispatch with
- * coalescing and a pending-wake outbox.
+ * Wake delivery for opencode-swarm: mention parsing, full-text post wake
+ * formatting, and hardened dispatch with coalescing and a pending-wake outbox.
  */
 
 import { memberBySession, readBoard, readState, withQueue, writeState } from "./store.ts"
