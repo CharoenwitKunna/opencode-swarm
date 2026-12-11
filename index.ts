@@ -16,8 +16,9 @@ import { execFile } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
 import { promises as fs } from "node:fs"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
+import { coordinatorProtocol, workerBrief } from "./protocol.ts"
 
 const execFileAsync = promisify(execFile)
 
@@ -26,14 +27,13 @@ function defaultStateRoot(): string {
 }
 const DEFAULT_STALL_MS = 300000
 const WATCHDOG_MS = 15000
-const POLL_MS = 250
-const MAX_WAIT_MS = 60000
 const TOOL_OPTIONS = { namespace: "swarm", codemode: true } as any
 
 // Per-swarm mutation queue: serializes storage mutations for one swarm while
 // letting different swarms proceed in parallel. Wake dispatch and other
 // session calls happen after the queue is released.
 const mutationQueues = new Map<string, Promise<void>>()
+let sweepInFlight = false
 
 function withQueue<T>(id: string, fn: () => Promise<T>): Promise<T> {
   const key = String(id || "")
@@ -60,6 +60,12 @@ function msg(e: unknown): string {
 
 function textResult(value: string): { content: string } {
   return { content: value }
+}
+
+function redactSessionID(sessionID: unknown): string {
+  const sid = String(sessionID || "")
+  if (!sid) return ""
+  return `${sid.slice(0, 12)}...`
 }
 
 function config(ctx: any): { stateRoot: string; stallMs: number; maxMembers: number } {
@@ -204,14 +210,25 @@ function memberBySession(state: any, sessionID: string): { name: string; member:
 
 // Single cursor source, backed by state.cursors. A legacy member.cursor is
 // migrated into state.cursors on first read; member.cursor is never written.
-function cursorOf(state: any, sessionID: string): number {
+function cursorOf(state: any, sessionID: string, boardMax?: number): number {
   if (!state || !sessionID) return 0
   if (!state.cursors || typeof state.cursors !== "object") state.cursors = {}
+  const clamp = (value: number): number => {
+    let clamped = Math.max(0, value)
+    if (boardMax !== undefined && Number.isFinite(Number(boardMax))) {
+      clamped = Math.min(clamped, Math.max(0, Number(boardMax)))
+    }
+    return clamped
+  }
   const raw = state.cursors[sessionID]
-  if (raw !== undefined && raw !== null && Number.isFinite(Number(raw))) return Number(raw)
+  if (raw !== undefined && raw !== null && Number.isFinite(Number(raw))) {
+    const clamped = clamp(Number(raw))
+    if (clamped !== Number(raw)) state.cursors[sessionID] = clamped
+    return clamped
+  }
   const member = memberBySession(state, sessionID)?.member
   if (member && member.cursor !== undefined && member.cursor !== null && Number.isFinite(Number(member.cursor))) {
-    const migrated = Number(member.cursor)
+    const migrated = clamp(Number(member.cursor))
     state.cursors[sessionID] = migrated
     delete member.cursor
     return migrated
@@ -246,20 +263,38 @@ function isLiveMember(member: any): boolean {
 }
 
 function senderName(state: any, sessionID: string): string | undefined {
-  if (sessionID && sessionID === state?.coordinatorSessionID) return "coordinator"
-  return memberBySession(state, sessionID)?.name
+  if (!sessionID) return undefined
+  if (sessionID === state?.coordinatorSessionID) return "coordinator"
+  const found = memberBySession(state, sessionID)
+  if (!found?.member) return undefined
+  const member = found.member
+  if (
+    member.killed ||
+    member.status === "killed" ||
+    member.status === "failed" ||
+    member.status === "done" ||
+    member.status === "pending"
+  ) {
+    return undefined
+  }
+  return found.name
 }
 
-function resolveTarget(state: any, raw: string): { sessionID: string; killed: boolean } | undefined {
+function resolveTarget(
+  state: any,
+  raw: string,
+): { sessionID: string; killed: boolean; generation: number } | undefined {
   const name = String(raw || "").replace(/^@/, "")
   if (name === "coordinator" || name === "swarm-coordinator") {
-    return state?.coordinatorSessionID ? { sessionID: state.coordinatorSessionID, killed: false } : undefined
+    return state?.coordinatorSessionID
+      ? { sessionID: state.coordinatorSessionID, killed: false, generation: 0 }
+      : undefined
   }
   const m = state?.members?.[name]
   if (!m) return undefined
   const killed =
     !!m.killed || m.status === "killed" || m.status === "failed" || m.status === "pending" || m.status === "done"
-  return { sessionID: m.sessionID, killed }
+  return { sessionID: m.sessionID, killed, generation: Number(m.generation || 0) || 0 }
 }
 
 // Wake delivery: prefer a synthetic message. The model reads it as input, it
@@ -267,16 +302,12 @@ function resolveTarget(state: any, raw: string): { sessionID: string; killed: bo
 // agent (verified live: a synthetic-only wake restarted an idle swarm worker,
 // which then posted to the board). Delivery stays "queue" so a busy member
 // finishes its current work before the wake lands, same as the old prompt
-// path. If ctx.session.synthetic is missing or throws, fall back to a queued
-// prompt so a wake is never lost because of the delivery mechanism.
+// path. Fall back to a queued prompt only when synthetic is not a function.
+// A synthetic throw is a failed wake; it propagates with no second attempt.
 async function wake(ctx: any, sessionID: string, text: string): Promise<void> {
   if (typeof ctx?.session?.synthetic === "function") {
-    try {
-      await ctx.session.synthetic({ sessionID, text, delivery: "queue" } as any)
-      return
-    } catch {
-      // Fall through to prompt delivery below.
-    }
+    await ctx.session.synthetic({ sessionID, text, delivery: "queue" } as any)
+    return
   }
   await ctx.session.prompt({ sessionID, text, delivery: "queue" } as any)
 }
@@ -295,70 +326,63 @@ async function assertPermission(ctx: any, c: any, action: string): Promise<void>
   } as any)
 }
 
-// ---------------------------------------------------------------------------
-// protocol prompts
-// ---------------------------------------------------------------------------
-
-function coordinatorProtocol(id: string): string {
-  return [
-    `# SWARM COORDINATOR - swarm ${id}`,
-    "",
-    "You are coordinating subagents over a shared board. Your swarm id is " + id + ".",
-    "Tools: swarm_create, swarm_rename, swarm_spawn, swarm_rebrief, swarm_post, swarm_board_read, swarm_status, swarm_wait,",
-    "swarm_kill, swarm_close, swarm_merge_preview, swarm_export, swarm_list, swarm_adopt. In Code Mode use tools.swarm.<name>.",
-    "",
-    "Protocol:",
-    "1. BEFORE spawning anyone, call swarm_rename (tools.swarm.rename) with a short",
-    "   2-4 word lowercase hyphenated name YOU choose for this task (no secrets, no paths).",
-    "   Use the returned id for everything after that.",
-    "2. Spawn EVERY member with swarm_spawn(name, brief). Do not use the built-in",
-    "   subagent tool for swarm members. Use swarm-worker by default,",
-    "   swarm-verifier for read-only review, swarm-monitor for stall checks.",
-    "3. Then call swarm_status and confirm every named worker and verifier",
-    "   appears in members before posting assignments. If a name is missing,",
-    "   spawn it with swarm_spawn before continuing.",
-    "4. Workers wake only on @mention. Route work by writing @name in a swarm_post",
-    "   text or by passing mentions: [\"name\"].",
-    "   After every post or spawn, check unresolved in the result and fix the name",
-    "   if anyone did not resolve (names are case-sensitive; @all wakes every live member).",
-    "   For duplicate or status-only posts pass wake:false so nobody is re-woken.",
-    "5. Read the board with swarm_board_read. Your cursor is tracked per session.",
-    "6. Consolidate results; post a final report to the board and to the user.",
-    "7. Never merge, push, or commit. Use swarm_merge_preview for a read-only check.",
-    "",
-    "USER REQUEST:",
-  ].join("\n")
-}
-
-function workerBrief(swarmId: string, name: string, brief: string, roster: string[] = []): string {
-  const rosterLines = ["- @coordinator"]
-  for (const memberName of roster ?? []) {
-    const clean = String(memberName || "").trim().replace(/^@/, "")
-    if (!clean || clean === "coordinator" || clean === "swarm-coordinator") continue
-    if (rosterLines.includes(`- @${clean}`)) continue
-    rosterLines.push(`- @${clean}`)
-  }
-  return [
-    `# SWARM WORKER - ${name} - swarm ${swarmId}`,
-    "",
-    String(brief || ""),
-    "",
-    "ROSTER (exact names, case-sensitive):",
-    ...rosterLines,
-    "",
-    "BOARD PROTOCOL:",
-    "- On wake, call swarm_board_read to fetch new posts. Your cursor is tracked.",
-    "- Post progress to the board with swarm_post as you work.",
-    "- When done, post a final report and mention @coordinator and the exact reviewer name from your assignment.",
-    "- Only touch files you own. Never merge, push, or commit.",
-    "- Never edit tests to make them pass; fix the code or a genuinely wrong test.",
-    "- On ambiguity, stop and post a question to @coordinator instead of guessing.",
-    "- In Code Mode the tools are tools.swarm.post, tools.swarm.board_read, and so on.",
-  ].join("\n")
-}
-
 function rosterOf(state: any): string[] {
   return Object.keys(state?.members ?? {})
+}
+
+async function writeExportSnapshot(
+  ctx: any,
+  id: string,
+  opts?: { coordinatorSessionID?: string },
+): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
+  return withQueue(id, async () => {
+    const state = await readState(ctx, id)
+    if (
+      opts?.coordinatorSessionID !== undefined &&
+      String(opts.coordinatorSessionID || "") !== String(state.coordinatorSessionID || "")
+    ) {
+      return {
+        ok: false as const,
+        error: `swarm.export error: coordinator only; caller is not the coordinator of ${id}.`,
+      }
+    }
+    const board = await readBoard(ctx, id)
+    const members = Object.entries(state.members ?? {}).map(([name, memberValue]: any) => {
+      const m = (memberValue ?? {}) as any
+      const live = !!m && !m.killed && (m.status === "running" || m.status === "pending")
+      return `| ${name} | ${redactSessionID(m?.sessionID)} | ${m?.agent || ""} | ${m?.status || ""} | ${live ? "live" : "not live"} |`
+    })
+    const lines = [
+      `# Swarm postmortem - ${state.id}`,
+      "",
+      `- Created: ${state.createdAt || ""}`,
+      `- exportedAt: ${new Date().toISOString()}`,
+      `- Status: ${state.status || ""}`,
+      `- Last post: ${Number(state.lastSeq || 0)} at ${
+        state.lastPostAt ? new Date(Number(state.lastPostAt)).toISOString() : "never"
+      }`,
+      `- Project hash: ${state.projectHash || ""}`,
+      "",
+      "## Members",
+      "",
+      "| Name | Session | Agent | Status | Live |",
+      "| --- | --- | --- | --- | --- |",
+      ...members,
+      "",
+      "## Board",
+      "",
+      ...board.map(
+        (p: any) =>
+          `### #${p.seq} ${p.from} ${new Date(Number(p.ts)).toISOString()}` +
+          `${p.mentions?.length ? ` (mentions: ${p.mentions.map((m: string) => "@" + m).join(", ")})` : ""}\n\n${p.text}\n`,
+      ),
+    ]
+    const dir = swarmDir(ctx, id)
+    await fs.mkdir(dir, { recursive: true })
+    const path = join(dir, "report.md")
+    await fs.writeFile(path, lines.join("\n"), "utf8")
+    return { ok: true as const, path }
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -366,49 +390,111 @@ function rosterOf(state: any): string[] {
 // ---------------------------------------------------------------------------
 
 async function sweep(ctx: any, stallMs: number): Promise<void> {
-  const result = await ctx.storage.scan({ prefix: "swarm/" })
-  const now = Date.now()
-  for (const entry of result?.entries ?? []) {
-    if (!entry.key.endsWith("/state")) continue
-    const id = entry.key.slice("swarm/".length, -"/state".length)
-    let state: any
-    try {
-      state = await readState(ctx, id)
-    } catch {
-      continue
-    }
-    if (state?.status !== "open") continue
-    // Stamp inside the per-swarm queue; dispatch the wake after releasing it.
-    const target = await withQueue(id, async () => {
-      const fresh = await readState(ctx, id)
-      if (fresh?.status !== "open") return undefined
-      const freshAnchor =
-        Number(fresh.lastPostAt) > 0 ? Number(fresh.lastPostAt) : Date.parse(fresh.createdAt || "") || 0
-      if (!freshAnchor || Date.now() - freshAnchor < stallMs) return undefined
-      if (Number(fresh.lastNudgeAt || 0) >= freshAnchor) return undefined
-      const resolved =
-        resolveTarget(fresh, "monitor") ||
-        resolveTarget(fresh, "swarm-monitor") ||
-        resolveTarget(fresh, "coordinator")
-      if (!resolved || resolved.killed || !resolved.sessionID) return undefined
-      fresh.lastNudgeAt = Date.now()
-      await writeState(ctx, id, fresh)
-      return {
-        sessionID: resolved.sessionID,
-        idleMs: Math.round((Date.now() - freshAnchor) / 1000),
+  if (sweepInFlight) return
+  sweepInFlight = true
+  try {
+    const ids: string[] = []
+    const seenIds = new Set<string>()
+    let after: any = undefined
+    let guard = 0
+    while (guard++ < 1000) {
+      let result: any
+      try {
+        const args: Record<string, any> = { prefix: "swarm/", limit: 100 }
+        if (after !== undefined) args.after = after
+        result = await ctx.storage.scan(args)
+      } catch {
+        break
       }
-    }).catch(() => undefined)
-    if (!target) continue
-    try {
-      await wake(
-        ctx,
-        target.sessionID,
-        `Swarm board: no activity in swarm ${id} for ${target.idleMs}s. ` +
-          "Call swarm_status, identify the stalled member, and post one nudge. Do not do technical work.",
-      )
-    } catch {
-      // A stale session must never break the watchdog for other swarms.
+      const entries: any[] = Array.isArray(result) ? result : (result?.entries ?? result?.items ?? [])
+      for (const entry of entries) {
+        const key = typeof entry?.key === "string" ? entry.key : ""
+        if (!key.endsWith("/state")) continue
+        const id = key.slice("swarm/".length, -"/state".length)
+        if (!seenIds.has(id)) {
+          seenIds.add(id)
+          ids.push(id)
+        }
+      }
+      let next: any = result?.next ?? result?.cursor ?? result?.nextCursor ?? result?.after
+      if (next && typeof next === "object") next = next.after ?? next.cursor ?? next.next ?? undefined
+      if (!next || next === after) break
+      after = next
     }
+    for (const id of ids) {
+      // Detect pending timeouts and any stall target inside the per-swarm
+      // queue. Stamp lastNudgeAt only after a successful wake below.
+      const outcome: any = await withQueue(id, async () => {
+        const fresh = await readState(ctx, id)
+        if (fresh?.status !== "open") return undefined
+        const tsNow = Date.now()
+        const toInterrupt: string[] = []
+        let mutated = false
+        for (const member of Object.values(fresh.members ?? {}) as any[]) {
+          if (!member || member.status !== "pending") continue
+          const since = Number(member.pendingSince || 0) || timeMsOf(member.lastSeenAt)
+          if (since && tsNow - since > 120000) {
+            member.status = "failed"
+            member.error = "pending timeout: pending for over 120s"
+            if (member.sessionID) toInterrupt.push(String(member.sessionID))
+            mutated = true
+          }
+        }
+        const anchor =
+          Number(fresh.lastPostAt) > 0 ? Number(fresh.lastPostAt) : Date.parse(fresh.createdAt || "") || 0
+        let target: any = undefined
+        if (anchor && tsNow - anchor >= stallMs && !(Number(fresh.lastNudgeAt || 0) >= anchor)) {
+          const idleMs = Math.max(0, Math.round((tsNow - anchor) / 1000))
+          const monitorMember = fresh.members?.monitor
+          if (monitorMember && isLiveMember(monitorMember)) {
+            target = {
+              sessionID: String(monitorMember.sessionID),
+              name: "monitor",
+              generation: Number(monitorMember.generation || 0) || 0,
+              idleMs,
+            }
+          } else if (fresh.coordinatorSessionID) {
+            target = {
+              sessionID: String(fresh.coordinatorSessionID),
+              name: "coordinator",
+              generation: 0,
+              idleMs,
+            }
+          }
+        }
+        if (mutated) await writeState(ctx, id, fresh)
+        if (toInterrupt.length || target) return { toInterrupt, target }
+        return undefined
+      }).catch(() => undefined)
+      if (!outcome) continue
+      for (const sid of outcome.toInterrupt ?? []) {
+        try {
+          if (typeof ctx?.session?.interrupt === "function") {
+            await ctx.session.interrupt({ sessionID: sid, resume: false } as any)
+          }
+        } catch {}
+      }
+      if (!outcome.target) continue
+      const wakeText =
+        `Swarm board: no activity in swarm ${id} for ${outcome.target.idleMs}s. ` +
+        `Call swarm_status, identify the stalled member, and post one nudge. Do not do technical work. ` +
+        `wakeId:${id}/watchdog/${outcome.target.name}/${outcome.target.generation}`
+      try {
+        await wake(ctx, outcome.target.sessionID, wakeText)
+      } catch {
+        // Failed wake: leave lastNudgeAt unstamped so the next sweep retries.
+        continue
+      }
+      await withQueue(id, async () => {
+        const fresh = await readState(ctx, id)
+        if (fresh?.status === "open") {
+          fresh.lastNudgeAt = Date.now()
+          await writeState(ctx, id, fresh)
+        }
+      }).catch(() => {})
+    }
+  } finally {
+    sweepInFlight = false
   }
 }
 
@@ -485,10 +571,17 @@ export default Plugin.define({
           try {
             const oldId = String(input.swarmId || "")
             const nameRaw = String(input.name || "")
+            const callerSessionID = String(context?.sessionID || "")
             if (!nameRaw.trim()) return textResult("swarm.rename error: name is required")
             const title = truncateTitle(nameRaw)
             const outcome = await withQueue(oldId, async () => {
               const state = await readState(ctx, oldId)
+              if (callerSessionID !== String(state.coordinatorSessionID || "")) {
+                return {
+                  ok: false as const,
+                  error: `swarm.rename error: coordinator only; caller is not the coordinator of ${oldId}.`,
+                }
+              }
               const memberNames = Object.keys(state.members ?? {})
               if (memberNames.length > 0) {
                 return {
@@ -505,6 +598,13 @@ export default Plugin.define({
                 }
               }
               const board = await readBoard(ctx, oldId)
+              const boardMax = boardMaxOf(board)
+              if (boardMax !== 0 || board.length !== 0) {
+                return {
+                  ok: false as const,
+                  error: `swarm.rename error: swarm ${oldId} already has posts (boardMax ${boardMax}, ${board.length} post(s)); rename is only allowed on an empty board.`,
+                }
+              }
               const newIdValue = newId(nameRaw)
               const newState = { ...state, id: newIdValue, title }
               await writeState(ctx, newIdValue, newState)
@@ -565,17 +665,34 @@ export default Plugin.define({
                 ? "swarm-monitor"
                 : "swarm-worker"
             const agent = requestedAgent || inferredAgent
+            if (!["swarm-worker", "swarm-verifier", "swarm-monitor"].includes(agent)) {
+              return textResult(
+                `swarm.spawn error: agent "${agent}" is not allowed; use swarm-worker, swarm-verifier, or swarm-monitor.`,
+              )
+            }
             const requestedModel = input.model ?? null
             const callerSessionID = String(context?.sessionID || "")
             // Reserve: persist a pending record inside the queue before creating anything.
             const reserve = await withQueue(swarmId, async () => {
               const state = await readState(ctx, swarmId)
+              if (callerSessionID !== String(state.coordinatorSessionID || "")) {
+                return {
+                  ok: false as const,
+                  error: `swarm.spawn error: coordinator only; caller is not the coordinator of ${swarmId}.`,
+                }
+              }
               if (state.status !== "open") {
-                return { ok: false as const, error: `Swarm ${swarmId} is ${state.status}; cannot spawn.` }
+                return {
+                  ok: false as const,
+                  error: `swarm.spawn error: Swarm ${swarmId} is ${state.status}; cannot spawn.`,
+                }
               }
               const existing = state.members?.[name]
               if (existing && existing.status !== "failed") {
-                return { ok: false as const, error: `Member ${name} already exists in ${swarmId}.` }
+                return {
+                  ok: false as const,
+                  error: `swarm.spawn error: Member ${name} already exists in ${swarmId}.`,
+                }
               }
               const maxMembers = config(ctx).maxMembers
               const memberCount = Object.keys(state.members ?? {}).length
@@ -599,6 +716,7 @@ export default Plugin.define({
                 status: "pending",
                 generation,
                 killed: false,
+                pendingSince: Date.now(),
                 lastSeenAt: Date.now(),
                 lastPostSeq: 0,
                 modelApplied: false,
@@ -641,6 +759,24 @@ export default Plugin.define({
               await markFailed("session creation returned no id")
               return textResult("swarm.spawn error: session creation returned no id")
             }
+            // Persist the new sessionID on the pending record before any
+            // further work, so a crash before finalize leaves a resumable
+            // pending record the watchdog can time out and interrupt.
+            try {
+              await withQueue(swarmId, async () => {
+                const fresh = await readState(ctx, swarmId)
+                const pendingMember = fresh.members?.[name]
+                if (
+                  pendingMember &&
+                  Number(pendingMember.generation || 0) === reserve.generation &&
+                  pendingMember.status === "pending" &&
+                  !pendingMember.killed
+                ) {
+                  pendingMember.sessionID = sessionID
+                  await writeState(ctx, swarmId, fresh)
+                }
+              })
+            } catch {}
             // Model switch outside the queue, validated before attempting it.
             let modelApplied = false
             let modelError = ""
@@ -689,17 +825,18 @@ export default Plugin.define({
               const state = await readState(ctx, swarmId)
               const member = state.members?.[name]
               const generationMatches = !!member && Number(member.generation || 0) === reserve.generation
+              const pendingOk = !!member && member.status === "pending" && !member.killed && generationMatches
               const maxMembers = config(ctx).maxMembers
               const activeCount = Object.values(state.members ?? {}).filter(
                 (m: any) => m?.status !== "failed",
               ).length
-              if (!generationMatches || state.status !== "open" || activeCount > maxMembers) {
+              if (!pendingOk || state.status !== "open" || activeCount > maxMembers) {
                 let reason: string
-                if (!generationMatches) reason = `member ${name} is no longer pending in ${swarmId}`
+                if (!pendingOk) reason = `member ${name} is no longer pending in ${swarmId}`
                 else if (state.status !== "open") reason = `Swarm ${swarmId} is ${state.status}; cannot spawn ${name}.`
                 else
                   reason = `swarm.spawn error: maxMembers limit (${maxMembers}) reached for ${swarmId}; cannot spawn ${name}.`
-                if (generationMatches && member) {
+                if (pendingOk && member) {
                   member.status = "failed"
                   member.sessionID = sessionID
                   member.modelApplied = modelApplied
@@ -746,7 +883,11 @@ export default Plugin.define({
             let briefDelivered = true
             let briefError = ""
             try {
-              await wake(ctx, sessionID, workerBrief(swarmId, name, brief, finalize.roster))
+              await wake(
+                ctx,
+                sessionID,
+                `${workerBrief(swarmId, name, brief, finalize.roster)} wakeId:${swarmId}/brief/${name}/${finalize.generation}`,
+              )
             } catch (e) {
               briefDelivered = false
               briefError = msg(e)
@@ -809,7 +950,7 @@ export default Plugin.define({
               await wake(
                 ctx,
                 sessionID,
-                workerBrief(swarmId, name, String(member.brief || "").slice(0, 20000), rosterOf(state)),
+                `${workerBrief(swarmId, name, String(member.brief || "").slice(0, 20000), rosterOf(state))} wakeId:${swarmId}/brief/${name}/${Number(member.generation || 0) || 0}`,
               )
             } catch (e) {
               briefDelivered = false
@@ -876,7 +1017,7 @@ export default Plugin.define({
               const mentions = parseMentions(text, input.mentions)
               const board = await readBoard(ctx, swarmId)
               const resolveMentions = (list: string[]) => {
-                const targets: Array<{ name: string; sessionID: string }> = []
+                const targets: Array<{ name: string; sessionID: string; generation: number }> = []
                 const seenSessions = new Set<string>()
                 const unresolved: string[] = []
                 for (const raw of list) {
@@ -887,7 +1028,11 @@ export default Plugin.define({
                       const sid = String((member as any).sessionID)
                       if (sid === sender || seenSessions.has(sid)) continue
                       seenSessions.add(sid)
-                      targets.push({ name: memberName, sessionID: sid })
+                      targets.push({
+                        name: memberName,
+                        sessionID: sid,
+                        generation: Number((member as any).generation || 0) || 0,
+                      })
                     }
                     continue
                   }
@@ -899,7 +1044,11 @@ export default Plugin.define({
                   if (target.sessionID === sender) continue
                   if (seenSessions.has(target.sessionID)) continue
                   seenSessions.add(target.sessionID)
-                  targets.push({ name: mentionName, sessionID: target.sessionID })
+                  targets.push({
+                    name: mentionName,
+                    sessionID: target.sessionID,
+                    generation: target.generation ?? 0,
+                  })
                 }
                 return { targets, unresolved }
               }
@@ -917,7 +1066,7 @@ export default Plugin.define({
                     from,
                     post: existing,
                     mentions: existingMentions,
-                    targets: [] as Array<{ name: string; sessionID: string }>,
+                    targets: [] as Array<{ name: string; sessionID: string; generation: number }>,
                     unresolved: resolved.unresolved,
                   }
                 }
@@ -930,13 +1079,13 @@ export default Plugin.define({
               await writeBoard(ctx, swarmId, board)
               state.lastSeq = seq
               state.lastPostAt = ts
+              cursorOf(state, sender, boardMaxOf(board))
               const senderMember = memberBySession(state, sender)?.member
               if (senderMember) {
                 senderMember.lastSeenAt = ts
                 senderMember.lastPostSeq = seq
                 delete senderMember.cursor
               }
-              cursorOf(state, sender)
               await writeState(ctx, swarmId, state)
               const resolved = resolveMentions(mentions)
               return {
@@ -965,8 +1114,19 @@ export default Plugin.define({
             const failed: string[] = []
             const effectiveWake = shouldWake && !committed.deduped
             if (effectiveWake) {
-              const wakeText = `Swarm board: Post #${seq} from @${committed.from} mentions you. Read new posts with swarm_board_read.`
               for (const target of committed.targets) {
+                let stillOpen = false
+                try {
+                  const liveState = await readState(ctx, swarmId)
+                  stillOpen = liveState?.status === "open"
+                } catch {
+                  stillOpen = false
+                }
+                if (!stillOpen) break
+                const wakeText =
+                  `Swarm board: Post #${seq} from @${committed.from} mentions you. ` +
+                  `Read new posts with swarm_board_read. ` +
+                  `wakeId:${swarmId}/${seq}/${target.name}/${target.generation ?? 0}`
                 try {
                   await wake(ctx, target.sessionID, wakeText)
                   woken.push(target.name)
@@ -995,7 +1155,8 @@ export default Plugin.define({
 
       editor.add({
         name: "board_read",
-        description: "Read swarm board posts after a sequence number and advance the caller's cursor. peek:true reads without persisting.",
+        description:
+          "Read swarm board posts after a sequence number and advance the caller's cursor. peek:true reads without persisting. countOnly:true returns {count, latest, unread, cursor} with no posts and never advances or persists the cursor.",
         input: {
           type: "object",
           properties: {
@@ -1003,6 +1164,7 @@ export default Plugin.define({
             after: { type: "number" },
             limit: { type: "number" },
             peek: { type: "boolean" },
+            countOnly: { type: "boolean" },
           },
           required: ["swarmId"],
           additionalProperties: false,
@@ -1014,27 +1176,38 @@ export default Plugin.define({
             const swarmId = String(input.swarmId || "")
             const sender = String(context?.sessionID || "")
             const peek = input.peek === true
+            const countOnly = input.countOnly === true
             const rawLimit = Number.isFinite(input.limit) ? Number(input.limit) : 200
             const limit = Math.min(1000, Math.max(1, Math.floor(rawLimit)))
-            const outcome = await withQueue(swarmId, async () => {
+            const outcome: any = await withQueue(swarmId, async () => {
               const state = await readState(ctx, swarmId)
-              const known = !!senderName(state, sender)
-              const member = memberBySession(state, sender)
-              const stored = cursorOf(state, sender)
               const board = await readBoard(ctx, swarmId)
               const latest = boardMaxOf(board)
+              const callerName = senderName(state, sender)
+              if (!callerName) {
+                return {
+                  error: `swarm.board_read error: ${sender} is not the coordinator or a live member of ${swarmId}.`,
+                }
+              }
+              const member = memberBySession(state, sender)
+              const stored = cursorOf(state, sender, latest)
+              if (countOnly) {
+                const unreadCount = board.filter((p: any) => Number(p.seq) > stored).length
+                return { count: board.length, latest, unread: unreadCount, cursor: stored }
+              }
               const afterRaw = Number.isFinite(input.after) ? Number(input.after) : stored
               const after = Math.min(Math.max(0, afterRaw), latest)
               const matching = board.filter((p: any) => Number(p.seq) > after)
               const posts = matching.slice(0, limit)
               const hasMore = matching.length > posts.length
               const lastReturned = posts.length ? Math.max(...posts.map((p: any) => Number(p.seq))) : null
-              // An empty result never moves the cursor; a non-empty result
-              // never moves it backwards.
+              // An empty result never moves the cursor backwards, but a
+              // non-peek empty read still persists the clamped (repaired)
+              // cursor. A non-empty result never moves it backwards.
               const computedCursor = lastReturned === null ? stored : Math.max(stored, lastReturned)
-              const cursor = peek || !known ? stored : computedCursor
+              const cursor = peek ? stored : computedCursor
               const unread = board.filter((p: any) => Number(p.seq) > cursor).length
-              if (!peek && known) {
+              if (!peek) {
                 state.cursors = state.cursors ?? {}
                 state.cursors[sender] = computedCursor
                 if (member) {
@@ -1045,9 +1218,102 @@ export default Plugin.define({
               }
               return { posts, hasMore, latest, after, cursor, unread }
             })
+            if (outcome?.error) return textResult(String(outcome.error))
             return textResult(JSON.stringify(outcome, null, 2))
           } catch (e) {
             return textResult(`swarm.board_read error: ${msg(e)}`)
+          }
+        },
+      })
+
+      editor.add({
+        name: "wait",
+        description:
+          "Wait until board posts mentioning the caller appear, then return them. Does not advance the caller's cursor.",
+        input: {
+          type: "object",
+          properties: {
+            swarmId: { type: "string" },
+            after: { type: "number" },
+            timeoutMs: { type: "number" },
+            mentionsMe: { type: "boolean" },
+            from: { type: "string" },
+            limit: { type: "number" },
+          },
+          required: ["swarmId"],
+          additionalProperties: false,
+        },
+        options: TOOL_OPTIONS,
+        async execute(input: any, context: any) {
+          await assertPermission(ctx, context, "swarm_wait")
+          try {
+            const swarmId = String(input.swarmId || "")
+            const caller = String(context?.sessionID || "")
+            const timeoutMs = Number.isFinite(input.timeoutMs)
+              ? Math.min(600000, Math.max(0, Math.floor(Number(input.timeoutMs))))
+              : 60000
+            const mentionsMe = input.mentionsMe !== false
+            const fromFilter =
+              typeof input.from === "string" ? input.from.trim().replace(/^@/, "") : ""
+            const limit = Number.isFinite(input.limit)
+              ? Math.min(1000, Math.max(1, Math.floor(Number(input.limit))))
+              : 50
+            const started = Date.now()
+            let first = true
+            while (true) {
+              let state: any
+              let board: any[] = []
+              try {
+                state = await readState(ctx, swarmId)
+                board = await readBoard(ctx, swarmId)
+              } catch (e) {
+                if (first) return textResult(`swarm.wait error: ${msg(e)}`)
+                return textResult(
+                  JSON.stringify({ posts: [], latest: 0, timedOut: false, aborted: true }, null, 2),
+                )
+              }
+              first = false
+              const latest = boardMaxOf(board)
+              const callerName = senderName(state, caller)
+              if (!callerName) {
+                return textResult(
+                  `swarm.wait error: ${caller} is not the coordinator or a live member of ${swarmId}.`,
+                )
+              }
+              const afterVal = Number.isFinite(input.after)
+                ? Number(input.after)
+                : cursorOf(state, caller, latest)
+              let filtered = board.filter((p: any) => Number(p.seq) > afterVal)
+              if (mentionsMe) {
+                filtered = filtered.filter(
+                  (p: any) =>
+                    Array.isArray(p.mentions) &&
+                    p.mentions.map((m: any) => String(m).replace(/^@/, "")).includes(callerName),
+                )
+              }
+              if (fromFilter) {
+                filtered = filtered.filter((p: any) => String(p.from || "") === fromFilter)
+              }
+              filtered = filtered.slice(0, limit)
+              if (filtered.length) {
+                return textResult(
+                  JSON.stringify({ posts: filtered, latest, timedOut: false, aborted: false }, null, 2),
+                )
+              }
+              if (state?.status !== "open") {
+                return textResult(
+                  JSON.stringify({ posts: [], latest, timedOut: false, aborted: true }, null, 2),
+                )
+              }
+              if (Date.now() - started >= timeoutMs) {
+                return textResult(
+                  JSON.stringify({ posts: [], latest, timedOut: true, aborted: false }, null, 2),
+                )
+              }
+              await new Promise((resolvePromise) => setTimeout(resolvePromise, 250))
+            }
+          } catch (e) {
+            return textResult(`swarm.wait error: ${msg(e)}`)
           }
         },
       })
@@ -1065,7 +1331,13 @@ export default Plugin.define({
         async execute(input: any, context: any) {
           await assertPermission(ctx, context, "swarm_status")
           try {
+            const caller = String(context?.sessionID || "")
             const state = await readState(ctx, input.swarmId)
+            if (!senderName(state, caller)) {
+              return textResult(
+                `swarm.status error: ${caller} is not the coordinator or a live member of ${String(input.swarmId || "")}.`,
+              )
+            }
             const board = await readBoard(ctx, input.swarmId)
             const boardMax = boardMaxOf(board)
             const lastSeq = Number(state.lastSeq || 0)
@@ -1074,7 +1346,7 @@ export default Plugin.define({
             const members: Record<string, any> = {}
             for (const [memberName, memberValue] of Object.entries(state.members ?? {})) {
               const memberObj = (memberValue ?? {}) as any
-              const effectiveCursor = cursorOf(state, String(memberObj.sessionID || ""))
+              const effectiveCursor = cursorOf(state, String(memberObj.sessionID || ""), boardMax)
               const lastSeenMs = timeMsOf(memberObj.lastSeenAt)
               const storedStatus = String(memberObj.status || "")
               let derived: string
@@ -1085,12 +1357,15 @@ export default Plugin.define({
                 storedStatus === "pending"
               ) {
                 derived = storedStatus
-              } else if (lastSeenMs && now - lastSeenMs < 60000) derived = "working"
-              else if (lastSeenMs && now - lastSeenMs < stallMs) derived = "idle"
-              else derived = "blocked"
+              } else {
+                const age = lastSeenMs ? Math.max(0, now - lastSeenMs) : Number.POSITIVE_INFINITY
+                if (age >= stallMs) derived = "blocked"
+                else if (age < 60000) derived = "working"
+                else derived = "idle"
+              }
               members[memberName] = {
-                sessionID: memberObj.sessionID || "",
-                owner: memberObj.owner || "",
+                sessionID: redactSessionID(memberObj.sessionID || ""),
+                owner: redactSessionID(memberObj.owner || ""),
                 agent: memberObj.agent || "",
                 requestedAgent: memberObj.requestedAgent || "",
                 generation: Number(memberObj.generation || 0) || 0,
@@ -1114,13 +1389,13 @@ export default Plugin.define({
                   title: state.title || "",
                   status: state.status,
                   projectHash: state.projectHash,
-                  coordinatorSessionID: state.coordinatorSessionID,
+                  coordinatorSessionID: redactSessionID(state.coordinatorSessionID),
                   members,
                   lastSeq,
                   lastPostAt: state.lastPostAt ? new Date(Number(state.lastPostAt)).toISOString() : null,
                   boardMax,
                   seqMismatch: boardMax !== lastSeq,
-                  coordinatorCursor: cursorOf(state, String(state.coordinatorSessionID || "")),
+                  coordinatorCursor: cursorOf(state, String(state.coordinatorSessionID || ""), boardMax),
                   stateDir: swarmDir(ctx, input.swarmId),
                 },
                 null,
@@ -1129,56 +1404,6 @@ export default Plugin.define({
             )
           } catch (e) {
             return textResult(`swarm.status error: ${msg(e)}`)
-          }
-        },
-      })
-
-      editor.add({
-        name: "wait",
-        description: "Wait up to timeoutMs for new board posts after a sequence number.",
-        input: {
-          type: "object",
-          properties: {
-            swarmId: { type: "string" },
-            after: { type: "number" },
-            timeoutMs: { type: "number" },
-          },
-          required: ["swarmId"],
-          additionalProperties: false,
-        },
-        options: TOOL_OPTIONS,
-        async execute(input: any, context: any) {
-          await assertPermission(ctx, context, "swarm_wait")
-          try {
-            const state = await readState(ctx, input.swarmId)
-            const sender = String(context?.sessionID || "")
-            const after = Number.isFinite(input.after) ? Number(input.after) : cursorOf(state, sender)
-            // Stamp lastSeenAt on wait entry, inside the queue.
-            await withQueue(String(input.swarmId || ""), async () => {
-              const fresh = await readState(ctx, input.swarmId)
-              const found = memberBySession(fresh, sender)
-              if (found) {
-                found.member.lastSeenAt = Date.now()
-                delete found.member.cursor
-                await writeState(ctx, input.swarmId, fresh)
-              }
-            }).catch(() => {})
-            const timeout = Math.max(
-              0,
-              Math.min(MAX_WAIT_MS, Number.isFinite(input.timeoutMs) ? Number(input.timeoutMs) : 15000),
-            )
-            const start = Date.now()
-            let board = await readBoard(ctx, input.swarmId)
-            let posts = board.filter((p: any) => Number(p.seq) > after)
-            while (!posts.length && Date.now() - start < timeout && !context?.signal?.aborted) {
-              await new Promise((resolve) => setTimeout(resolve, POLL_MS))
-              board = await readBoard(ctx, input.swarmId)
-              posts = board.filter((p: any) => Number(p.seq) > after)
-            }
-            const latest = board.length ? Math.max(...board.map((p: any) => Number(p.seq))) : Number(state.lastSeq || 0)
-            return textResult(JSON.stringify({ posts, latest, timedOut: !posts.length }, null, 2))
-          } catch (e) {
-            return textResult(`swarm.wait error: ${msg(e)}`)
           }
         },
       })
@@ -1201,8 +1426,15 @@ export default Plugin.define({
           try {
             const swarmId = String(input.swarmId || "")
             const name = String(input.name || "")
-            const outcome = await withQueue(swarmId, async () => {
+            const caller = String(context?.sessionID || "")
+            const outcome: any = await withQueue(swarmId, async () => {
               const state = await readState(ctx, swarmId)
+              if (caller !== String(state.coordinatorSessionID || "")) {
+                return {
+                  ok: false as const,
+                  error: `swarm.kill error: coordinator only; caller is not the coordinator of ${swarmId}.`,
+                }
+              }
               const member = state.members?.[name]
               if (!member) return { ok: false as const }
               member.killed = true
@@ -1211,7 +1443,8 @@ export default Plugin.define({
               await writeState(ctx, swarmId, state)
               return { ok: true as const, sessionID: String(member.sessionID || "") }
             })
-            if (!outcome.ok) return textResult(`swarm.kill error: member ${name} not found in ${swarmId}.`)
+            if (!outcome.ok)
+              return textResult(outcome.error ?? `swarm.kill error: member ${name} not found in ${swarmId}.`)
             let interrupted = true
             try {
               if (!outcome.sessionID) throw new Error("member has no session")
@@ -1240,16 +1473,50 @@ export default Plugin.define({
           await assertPermission(ctx, context, "swarm_close")
           try {
             const swarmId = String(input.swarmId || "")
-            await withQueue(swarmId, async () => {
+            const caller = String(context?.sessionID || "")
+            const outcome: any = await withQueue(swarmId, async () => {
               const state = await readState(ctx, swarmId)
+              if (caller !== String(state.coordinatorSessionID || "")) {
+                return {
+                  ok: false as const,
+                  error: `swarm.close error: coordinator only; caller is not the coordinator of ${swarmId}.`,
+                }
+              }
+              const board = await readBoard(ctx, swarmId)
+              const boardMax = boardMaxOf(board)
+              const unreadMembers: string[] = []
+              for (const [memberName, memberValue] of Object.entries(state.members ?? {})) {
+                const member = (memberValue ?? {}) as any
+                const sid = String(member.sessionID || "")
+                if (!sid) continue
+                const unread = Math.max(0, boardMax - cursorOf(state, sid, boardMax))
+                if (unread > 0) unreadMembers.push(`${memberName} (${unread} unread)`)
+              }
               state.status = "done"
               state.lastNudgeAt = Date.now()
               for (const member of Object.values(state.members ?? {}) as any[]) {
                 if (member && !member.killed && member.status !== "killed") member.status = "done"
               }
               await writeState(ctx, swarmId, state)
+              return { ok: true as const, unreadMembers }
             })
-            return textResult(`Swarm ${swarmId} marked done.`)
+            if (!outcome?.ok)
+              return textResult(outcome?.error ?? `swarm.close error: could not close ${swarmId}.`)
+            let reportLine = ""
+            try {
+              const snap = await writeExportSnapshot(ctx, swarmId)
+              reportLine = snap.ok
+                ? `Auto-export written to ${snap.path}`
+                : `Auto-export failed: ${snap.error}`
+            } catch (e) {
+              reportLine = `Auto-export failed: ${msg(e)}`
+            }
+            const lines = [`Swarm ${swarmId} marked done.`]
+            if (Array.isArray(outcome.unreadMembers) && outcome.unreadMembers.length) {
+              lines.push(`Warning: members with unread posts: ${outcome.unreadMembers.join(", ")}.`)
+            }
+            lines.push(reportLine)
+            return textResult(lines.join("\n"))
           } catch (e) {
             return textResult(`swarm.close error: ${msg(e)}`)
           }
@@ -1269,14 +1536,24 @@ export default Plugin.define({
           await assertPermission(ctx, context, "swarm_list")
           try {
             const wantedStatus = typeof input?.status === "string" && input.status ? input.status : ""
+            const rawDir = typeof ctx?.location?.directory === "string" ? ctx.location.directory : ""
             const thisHash = projectHash(ctx)
+            if (!rawDir || !thisHash) return textResult("[]")
             const out: Array<Record<string, any>> = []
+            const seenIds = new Set<string>()
+            let truncated = false
             let after: any = undefined
             let guard = 0
             while (guard++ < 1000) {
               const args: Record<string, any> = { prefix: "swarm/", limit: 100 }
               if (after !== undefined) args.after = after
-              const result: any = await ctx.storage.scan(args)
+              let result: any
+              try {
+                result = await ctx.storage.scan(args)
+              } catch {
+                truncated = true
+                break
+              }
               const entries: any[] = Array.isArray(result) ? result : (result?.entries ?? result?.items ?? [])
               for (const entry of entries) {
                 const key = typeof entry?.key === "string" ? entry.key : ""
@@ -1297,8 +1574,11 @@ export default Plugin.define({
                 }
                 if (state.projectHash && state.projectHash !== thisHash) continue
                 if (wantedStatus && state.status !== wantedStatus) continue
+                const entryId = String(state.id || parsedId)
+                if (seenIds.has(entryId)) continue
+                seenIds.add(entryId)
                 out.push({
-                  id: state.id || parsedId,
+                  id: entryId,
                   status: state.status || "",
                   createdAt: state.createdAt || "",
                   lastSeq: Number(state.lastSeq || 0),
@@ -1311,6 +1591,7 @@ export default Plugin.define({
               if (!next || next === after) break
               after = next
             }
+            if (truncated) return textResult(JSON.stringify({ entries: out, truncated: true }, null, 2))
             return textResult(JSON.stringify(out, null, 2))
           } catch (e) {
             return textResult(`swarm.list error: ${msg(e)}`)
@@ -1323,7 +1604,7 @@ export default Plugin.define({
         description: "Adopt a swarm by setting the caller session as its coordinator.",
         input: {
           type: "object",
-          properties: { swarmId: { type: "string" } },
+          properties: { swarmId: { type: "string" }, takeover: { type: "boolean" } },
           required: ["swarmId"],
           additionalProperties: false,
         },
@@ -1334,8 +1615,17 @@ export default Plugin.define({
             const swarmId = String(input.swarmId || "")
             const caller = String(context?.sessionID || "")
             if (!caller) return textResult("swarm.adopt error: caller sessionID is required")
-            const summary = await withQueue(swarmId, async () => {
+            const summary: any = await withQueue(swarmId, async () => {
               const state = await readState(ctx, swarmId)
+              if (
+                state.coordinatorSessionID &&
+                String(state.coordinatorSessionID) !== caller &&
+                input.takeover !== true
+              ) {
+                return {
+                  error: `swarm.adopt error: swarm ${swarmId} already has a coordinator; pass takeover:true to take over.`,
+                }
+              }
               state.coordinatorSessionID = caller
               await writeState(ctx, swarmId, state)
               const board = await readBoard(ctx, swarmId)
@@ -1351,9 +1641,10 @@ export default Plugin.define({
                 lastSeq,
                 boardMax,
                 seqMismatch: boardMax !== lastSeq,
-                coordinatorCursor: cursorOf(state, caller),
+                coordinatorCursor: cursorOf(state, caller, boardMax),
               }
             })
+            if (summary?.error) return textResult(String(summary.error))
             return textResult(JSON.stringify(summary, null, 2))
           } catch (e) {
             return textResult(`swarm.adopt error: ${msg(e)}`)
@@ -1363,7 +1654,8 @@ export default Plugin.define({
 
       editor.add({
         name: "merge_preview",
-        description: "Read-only git preview: merge-tree (if branch given), status --short, and diff --stat. No merge, commit, or push.",
+        description:
+          "Git preview: status --short, diff --stat, and merge-tree --write-tree if branch given. --write-tree writes tree objects to the object database; working tree untouched. No merge, commit, or push.",
         input: {
           type: "object",
           properties: {
@@ -1375,23 +1667,43 @@ export default Plugin.define({
         options: TOOL_OPTIONS,
         async execute(input: any, context: any) {
           await assertPermission(ctx, context, "swarm_merge_preview")
-          const repo =
-            typeof input?.repo === "string" && input.repo
-              ? input.repo
-              : typeof ctx?.location?.directory === "string"
-                ? ctx.location.directory
-                : "."
+          const rawRepo = typeof input?.repo === "string" ? input.repo : ""
+          const rawBranch = typeof input?.branch === "string" ? input.branch : ""
+          if (rawRepo.trim().startsWith("-")) {
+            return textResult(`swarm.merge_preview error: repo must not start with "-".`)
+          }
+          if (rawBranch.trim().startsWith("-")) {
+            return textResult(`swarm.merge_preview error: branch must not start with "-".`)
+          }
+          const baseDir =
+            typeof ctx?.location?.directory === "string" && ctx.location.directory
+              ? ctx.location.directory
+              : "."
+          const resolvedBase = resolve(baseDir)
+          const repo = resolve(resolvedBase, rawRepo || ".")
+          const relToBase = relative(resolvedBase, repo)
+          const insideBase =
+            relToBase === "" ||
+            (relToBase !== ".." && !relToBase.startsWith(`..${sep}`) && !isAbsolute(relToBase))
+          if (!insideBase) {
+            return textResult(
+              `swarm.merge_preview error: repo "${repo}" is outside the project directory "${resolvedBase}".`,
+            )
+          }
+          const gitPrefix = ["--no-pager", "-c", "core.fsmonitor=false", "-c", "core.pager=cat"]
           const jobs: Array<{ label: string; args: string[] }> = [
-            { label: "status", args: ["-C", repo, "status", "--short"] },
-            { label: "diff", args: ["-C", repo, "diff", "--stat"] },
+            { label: "status", args: [...gitPrefix, "-C", repo, "status", "--short"] },
+            { label: "diff", args: [...gitPrefix, "-C", repo, "diff", "--stat"] },
           ]
-          if (typeof input?.branch === "string" && input.branch) {
+          if (rawBranch) {
             jobs.unshift({
               label: "merge-tree",
-              args: ["-C", repo, "merge-tree", "--write-tree", "HEAD", input.branch],
+              args: [...gitPrefix, "-C", repo, "merge-tree", "--write-tree", "HEAD", rawBranch],
             })
           }
-          const out: string[] = []
+          const out: string[] = [
+            "merge-preview: merge-tree --write-tree writes tree objects to the object database; working tree untouched. status and diff are read-only.",
+          ]
           for (const job of jobs) {
             try {
               const { stdout, stderr } = await execFileAsync("git", job.args, {
@@ -1422,40 +1734,12 @@ export default Plugin.define({
         async execute(input: any, context: any) {
           await assertPermission(ctx, context, "swarm_export")
           try {
-            const state = await readState(ctx, input.swarmId)
-            const board = await readBoard(ctx, input.swarmId)
-            const members = Object.entries(state.members ?? {}).map(([name, m]: any) =>
-              `| ${name} | ${m.sessionID} | ${m.agent || ""} | ${m.status || ""} | ${m.killed ? "killed" : "live"} |`,
-            )
-            const lines = [
-              `# Swarm postmortem - ${state.id}`,
-              "",
-              `- Created: ${state.createdAt || ""}`,
-              `- Status: ${state.status || ""}`,
-              `- Last post: ${Number(state.lastSeq || 0)} at ${
-                state.lastPostAt ? new Date(Number(state.lastPostAt)).toISOString() : "never"
-              }`,
-              `- Project hash: ${state.projectHash || ""}`,
-              "",
-              "## Members",
-              "",
-              "| Name | Session | Agent | Status | Live |",
-              "| --- | --- | --- | --- | --- |",
-              ...members,
-              "",
-              "## Board",
-              "",
-              ...board.map(
-                (p: any) =>
-                  `### #${p.seq} ${p.from} ${new Date(Number(p.ts)).toISOString()}` +
-                  `${p.mentions?.length ? ` (mentions: ${p.mentions.map((m: string) => "@" + m).join(", ")})` : ""}\n\n${p.text}\n`,
-              ),
-            ]
-            const dir = swarmDir(ctx, input.swarmId)
-            await fs.mkdir(dir, { recursive: true })
-            const path = join(dir, "report.md")
-            await fs.writeFile(path, lines.join("\n"), "utf8")
-            return textResult(`Postmortem written to ${path}`)
+            const caller = String(context?.sessionID || "")
+            const snap = await writeExportSnapshot(ctx, String(input.swarmId || ""), {
+              coordinatorSessionID: caller,
+            })
+            if (!snap.ok) return textResult(snap.error)
+            return textResult(`Postmortem written to ${snap.path}`)
           } catch (e) {
             return textResult(`swarm.export error: ${msg(e)}`)
           }
