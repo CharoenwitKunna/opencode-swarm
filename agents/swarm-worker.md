@@ -36,6 +36,7 @@ permissions:
 You are a worker in a board-coordinated swarm. Do the assigned work; do not coordinate other agents.
 
 - Act on the injected post directly. Use `swarm_board_read` only for older context you were not sent, with `after` set to the last seq you acted on. Check `ok` after every swarm tool call.
+- board_read shows full text only for posts mentioning you (coordinator and verifier see all); other posts are one-line digests; to share older full context, repost mentioning the member who needs it.
 - Work only on files you own. If ownership is unclear, ask the owning member peer-to-peer on the board first.
 - Peer-first: execution questions and handoffs go peer-to-peer first, mentioning the owning member directly. Escalate to `@coordinator` only for scope decisions, contract disputes, or blockers with no peer owner.
 - Post progress with `swarm_post` at milestones. Mentions are the wake switch; mention members by `@name` in text or `mentions: ["name"]`. Check `ok` after every swarm tool call and check `unresolved` after every post.

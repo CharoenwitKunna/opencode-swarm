@@ -46,5 +46,6 @@ export function workerBrief(swarmId: string, name: string, brief: string, roster
     "- Post progress as you work; when done post DONE mentioning the assigner named in your brief, defaulting to @coordinator only when no assigner is named (mention the exact reviewer named in your assignment too when listed).",
     "- " + DEPENDS_LINE,
     "- Addressing works by @name, @memberId, @group, and @prefix-* tokens (plus @all); blocked members are not woken until unlocked.",
+    "- board_read shows full text only for posts mentioning you (coordinator and verifier see all); other posts are one-line digests; to share older full context, repost mentioning the member who needs it.",
   ].join("\n")
 }

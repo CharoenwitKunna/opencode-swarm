@@ -3,7 +3,7 @@
  * and export registrations.
  */
 
-import { backfillDoneSeqs, boardMax, boardMaxOf, config, cursorOf, derivedMemberState, effectiveStartSeq, exportSnapshot, hasDoneSeqs, lastWakeSeqOf, projectHash, readBoard, readState, redactSessionID, scanAll, senderName, swarmDir, timeMsOf, unsatisfiedDeps, withQueue, writeState } from "./store.ts"
+import { backfillDoneSeqs, boardMax, boardMaxOf, config, cursorOf, derivedMemberState, effectiveStartSeq, exportSnapshot, hasDoneSeqs, lastWakeSeqOf, projectHash, readBoard, readState, redactSessionID, scanAll, senderName, shapeBoardReadPost, swarmDir, timeMsOf, unsatisfiedDeps, withQueue, writeState } from "./store.ts"
 import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, TOOL_OPTIONS } from "./tools-shared.ts"
 import { registerActiveWaiter, unregisterActiveWaiter } from "./wake.ts"
 
@@ -49,7 +49,7 @@ export function registerReadTools(ctx: any, editor: any): void {
   editor.add({
     name: "board_read",
     description:
-      "Read swarm board posts after a sequence number. Pure history read: never advances or persists the caller's cursor (effective start derives from lastWakeSeq and poster activity). countOnly:true returns {count, latest, unread, cursor} with no posts. Optional from (array of sender names), mentionsMe and contains filters apply before limit; countOnly count is the filtered count, latest is overall, unread is unfiltered.",
+      "Read swarm board posts after a sequence number. Pure history read: never advances or persists the caller's cursor (effective start derives from lastWakeSeq and poster activity). countOnly:true returns {count, latest, unread, cursor} with no posts. Optional from (array of sender names), mentionsMe and contains filters apply before limit; countOnly count is the filtered count, latest is overall, unread is unfiltered. Posts that do not mention the caller return {preview, digest:true, chars} instead of full text; own posts and coordinator or swarm-verifier callers see full text.",
     input: {
       type: "object",
       properties: {
@@ -125,8 +125,11 @@ export function registerReadTools(ctx: any, editor: any): void {
             callerName,
             contains: containsFilter,
           })
-          const posts = matching.slice(0, limit)
-          const hasMore = matching.length > posts.length
+          const page = matching.slice(0, limit)
+          const hasMore = matching.length > page.length
+          // Filters and limit ran on the full board above; shape each
+          // returned post for this caller (full text or one-line digest).
+          const posts = page.map((p: any) => shapeBoardReadPost(state, sender, p, containsFilter))
           // Pure history read: the cursor is never advanced or persisted
           // here. The effective start for waits derives from lastWakeSeq
           // and poster activity instead.

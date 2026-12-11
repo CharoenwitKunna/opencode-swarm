@@ -499,18 +499,20 @@ export function isLiveMember(member: any): boolean {
   return member.status !== "killed" && member.status !== "failed" && member.status !== "pending" && member.status !== "done"
 }
 
-// Depth cap for swarm_create (scratch nesting): a caller who coordinates a
-// swarm or is a live member of one creates the next level down at that
-// swarm depth + 1. The deepest such swarm governs when several match. A
-// caller found nowhere starts at depth 0. Pure over plain state objects so
-// it can be stub-checked without storage.
+// Depth cap for swarm_create (scratch nesting): only live membership in a
+// non-done swarm counts. A caller who is a live member of any open or
+// closing swarm creates the next level down at the deepest such swarm
+// depth + 1. Coordinating a swarm alone adds nothing: a caller who is
+// only a coordinator (of any number of swarms) and a member nowhere starts
+// a sibling top-level swarm at depth 0. A missing depth reads as 0. Pure
+// over plain state objects so it can be stub-checked without storage.
 export function createDepthForCaller(states: any[], callerSessionID: string): number {
   const caller = String(callerSessionID || "")
   if (!caller) return 0
   let deepest = -1
   for (const state of states ?? []) {
     if (!state || typeof state !== "object") continue
-    const asCoordinator = String(state.coordinatorSessionID || "") === caller
+    if (String(state.status || "") === "done") continue
     let asLiveMember = false
     for (const member of Object.values(state.members ?? {}) as any[]) {
       if (member?.sessionID && String(member.sessionID) === caller && isLiveMember(member)) {
@@ -518,7 +520,7 @@ export function createDepthForCaller(states: any[], callerSessionID: string): nu
         break
       }
     }
-    if (!asCoordinator && !asLiveMember) continue
+    if (!asLiveMember) continue
     const raw = Number(state.depth ?? 0)
     const depth = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0
     if (depth > deepest) deepest = depth
@@ -773,6 +775,48 @@ export function mentionTokenMatchesMember(tokenRaw: unknown, memberName: string,
   const pattern = poolPrefixPattern(token)
   if (pattern && pattern.test(name)) return true
   return false
+}
+
+// Board read visibility: a caller sees the full post text only when it is
+// the coordinator, a swarm-verifier member, the post author, or a member
+// the post mentions (name, memberId, group, prefix token, or all). Every
+// other post is shaped into a one-line digest by shapeBoardReadPost.
+export function boardReadSeesFullPost(state: any, sessionID: string, post: any): boolean {
+  const sid = String(sessionID || "")
+  if (!sid || !state || !post || typeof post !== "object") return false
+  if (sid === String(state.coordinatorSessionID || "")) return true
+  const found = memberBySession(state, sid)
+  if (!found?.member) return false
+  if (String(found.member.agent || "") === "swarm-verifier") return true
+  if (cleanMemberName(post.from) === cleanMemberName(found.name)) return true
+  const mentions = Array.isArray(post.mentions) ? post.mentions : []
+  for (const rawToken of mentions) {
+    const token = cleanMemberName(rawToken)
+    if (!token) continue
+    if (token === "all") return true
+    if (mentionTokenMatchesMember(token, found.name, found.member)) return true
+  }
+  return false
+}
+
+export function boardDigestPreview(text: unknown, contains?: string): string {
+  const raw = String(text ?? "")
+  const needle = typeof contains === "string" ? contains : ""
+  if (needle) {
+    const idx = raw.indexOf(needle)
+    if (idx >= 0) {
+      const start = Math.max(0, idx - 60)
+      return raw.slice(start, start + 120).replace(/\r\n|\r|\n/g, " ")
+    }
+  }
+  return raw.slice(0, 120).replace(/\r\n|\r|\n/g, " ")
+}
+
+export function shapeBoardReadPost(state: any, sessionID: string, post: any, contains?: string): any {
+  if (boardReadSeesFullPost(state, sessionID, post)) return post
+  const rawText = String(post?.text ?? "")
+  const { text: _omittedText, ...rest } = post ?? {}
+  return { ...rest, preview: boardDigestPreview(rawText, contains), digest: true, chars: rawText.length }
 }
 
 export type ResolvedMentionTarget = {
