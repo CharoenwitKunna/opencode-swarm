@@ -22,6 +22,9 @@ npm install --no-audit --no-fund
 
 This installs the pinned `@opencode/plugin` 2.2.3 from `package.json`.
 
+Copy the agent profiles in `agents/` (`swarm-worker.md`, `swarm-verifier.md`, `swarm-monitor.md`) into `~/.config/opencode/agents/`.
+These profiles are required for the `swarm-worker`, `swarm-verifier`, and `swarm-monitor` agents.
+
 Add the plugin to the `plugins` array in `~/.config/opencode/opencode.json`:
 
 ```json
