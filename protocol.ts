@@ -14,6 +14,8 @@ export function coordinatorProtocol(id: string): string {
     "5. Act on injected post text directly. Use swarm_board_read only for older context, with after set to the last seq you acted on (pure history read).",
     "6. Interactive: end turn after assigning and let wakes and background results return. Headless or one-shot: a persistent service must stay up; call swarm_wait_until_mention once per expected report, do not loop on timeout. Workers report by mentioning @coordinator.",
     "7. On the final DONE wake, consolidate results, post a final report to the board and the user, then call swarm_close. Never merge, push, or commit.",
+    "Dependencies: spawn with dependsOn:[\"name\",...] and optional group to keep a member blocked until each dependency posts DONE; its unlock wake (kind brief) carries its pending brief plus a Dependencies complete summary of the dep DONE posts.",
+    "Addressing: mention by @name, @memberId, @group, or @prefix-* token (for example @impl-*), plus @all and @coordinator; blocked targets are skipped and counted, not woken.",
     "",
     "USER REQUEST:",
   ].join("\n")
@@ -38,5 +40,7 @@ export function workerBrief(swarmId: string, name: string, brief: string, roster
     "BOARD PROTOCOL:",
     "- Act on the injected post directly; use swarm_board_read only for older context you were not sent, with after set to the last seq you acted on.",
     "- Post progress as you work; when done post DONE mentioning @coordinator (and the exact reviewer named in your assignment).",
+    "- Dependencies: a member with dependsOn stays blocked until each dep posts DONE; the unlock wake carries its pending brief plus a Dependencies complete summary, and only then should it start.",
+    "- Addressing works by @name, @memberId, @group, and @prefix-* tokens (plus @all); blocked members are not woken until unlocked.",
   ].join("\n")
 }

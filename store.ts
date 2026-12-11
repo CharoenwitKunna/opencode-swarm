@@ -470,7 +470,8 @@ export function effectiveStartSeq(state: any, sessionID: string, memberName?: st
 export function derivedMemberState(member: any, nowMs: number, stallMs: number): string {
   const storedStatus = String(member?.status || "")
   if (member?.killed || storedStatus === "killed") return "killed"
-  if (storedStatus === "done" || storedStatus === "failed" || storedStatus === "pending") return storedStatus
+  if (storedStatus === "done" || storedStatus === "failed" || storedStatus === "pending" || storedStatus === "blocked")
+    return storedStatus
   const lastSeenMs = timeMsOf(member?.lastSeenAt)
   const age = lastSeenMs ? Math.max(0, nowMs - lastSeenMs) : Number.POSITIVE_INFINITY
   if (age >= stallMs) return "blocked"
@@ -506,7 +507,8 @@ export function senderName(state: any, sessionID: string): string | undefined {
     member.status === "killed" ||
     member.status === "failed" ||
     member.status === "done" ||
-    member.status === "pending"
+    member.status === "pending" ||
+    member.status === "blocked"
   ) {
     return undefined
   }
@@ -516,18 +518,413 @@ export function senderName(state: any, sessionID: string): string | undefined {
 export function resolveTarget(
   state: any,
   raw: string,
-): { sessionID: string; killed: boolean; generation: number } | undefined {
+): { sessionID: string; killed: boolean; generation: number; blocked: boolean; name: string; memberId: string | null } | undefined {
   const name = String(raw || "").replace(/^@/, "")
   if (name === "coordinator" || name === "swarm-coordinator") {
     return state?.coordinatorSessionID
-      ? { sessionID: state.coordinatorSessionID, killed: false, generation: 0 }
+      ? { sessionID: state.coordinatorSessionID, killed: false, generation: 0, blocked: false, name: "coordinator", memberId: null }
       : undefined
   }
-  const m = state?.members?.[name]
+  let canonical = name
+  let m = state?.members?.[name]
+  if (!m) {
+    for (const [memberName, memberValue] of Object.entries(state?.members ?? {})) {
+      const candidate = memberValue as any
+      if (candidate?.memberId && candidate.memberId === name) {
+        canonical = memberName
+        m = candidate
+        break
+      }
+    }
+  }
   if (!m) return undefined
   const killed =
     !!m.killed || m.status === "killed" || m.status === "failed" || m.status === "pending" || m.status === "done"
-  return { sessionID: m.sessionID, killed, generation: Number(m.generation || 0) || 0 }
+  return {
+    sessionID: m.sessionID,
+    killed,
+    generation: Number(m.generation || 0) || 0,
+    blocked: m.status === "blocked",
+    name: canonical,
+    memberId: m.memberId || null,
+  }
+}
+
+export function newMemberId(): string {
+  return "m-" + randomBytes(4).toString("hex")
+}
+
+export function newMemberIdForState(state: any): string {
+  const taken = new Set<string>()
+  for (const member of Object.values(state?.members ?? {}) as any[]) {
+    if (member?.memberId) taken.add(String(member.memberId))
+  }
+  let id = newMemberId()
+  while (taken.has(id)) id = newMemberId()
+  return id
+}
+
+export function cleanMemberName(value: unknown): string {
+  return String(value ?? "").trim().replace(/^@/, "").trim()
+}
+
+function membersMapOf(input: any): Record<string, any> {
+  if (!input || typeof input !== "object") return {}
+  if (
+    input.members &&
+    typeof input.members === "object" &&
+    ("coordinatorSessionID" in input || "lastSeq" in input || "status" in input)
+  ) {
+    return input.members
+  }
+  return input
+}
+
+export function normalizeDependsOn(membersInput: any, selfName: string, raw: unknown): { ok: true; dependsOn: string[] } | { ok: false; error: string } {
+  const members = membersMapOf(membersInput)
+  if (raw === undefined || raw === null) return { ok: true, dependsOn: [] }
+  if (!Array.isArray(raw)) return { ok: false, error: "dependsOn must be an array of member names" }
+  const deps: string[] = []
+  const seen = new Set<string>()
+  for (const entry of raw) {
+    if (typeof entry !== "string") return { ok: false, error: "dependsOn entries must be member name strings" }
+    const dep = cleanMemberName(entry)
+    if (!dep) return { ok: false, error: "dependsOn entries must be non-empty member names" }
+    if (seen.has(dep)) return { ok: false, error: `dependsOn contains duplicate member "${dep}"` }
+    seen.add(dep)
+    deps.push(dep)
+  }
+  const self = cleanMemberName(selfName)
+  for (const dep of deps) {
+    if (dep === self) return { ok: false, error: `dependsOn cannot include self "${self}"` }
+    if (!(dep in members)) {
+      return { ok: false, error: `dependsOn references unknown member "${dep}"` }
+    }
+  }
+  if (wouldCreateCycle(members, self, deps)) {
+    return { ok: false, error: `dependsOn would create a cycle involving "${self}"` }
+  }
+  return { ok: true, dependsOn: deps }
+}
+
+export function wouldCreateCycle(membersInput: any, selfName: string, dependsOn: string[]): boolean {
+  const members = membersMapOf(membersInput)
+  const graph = new Map<string, string[]>()
+  for (const [name, memberValue] of Object.entries(members ?? {})) {
+    const member = memberValue as any
+    const edges = Array.isArray(member?.dependsOn)
+      ? member.dependsOn.map((d: any) => cleanMemberName(d)).filter((d: string) => !!d)
+      : []
+    graph.set(name, edges)
+  }
+  graph.set(cleanMemberName(selfName), [...dependsOn])
+  const color = new Map<string, number>()
+  const visit = (node: string): boolean => {
+    const state = color.get(node) || 0
+    if (state === 1) return true
+    if (state === 2) return false
+    color.set(node, 1)
+    for (const next of graph.get(node) ?? []) {
+      if (visit(next)) return true
+    }
+    color.set(node, 2)
+    return false
+  }
+  for (const node of graph.keys()) {
+    if (visit(node)) return true
+  }
+  return false
+}
+
+export function isDoneText(text: unknown): boolean {
+  return /^(@\S+\s+)*DONE\b/i.test(String(text ?? "").trim())
+}
+
+export function depSatisfaction(
+  state: any,
+  board: any[],
+  depName: string,
+): { satisfied: boolean; seq: number; snippet: string; viaStatus: boolean } {
+  const dep = cleanMemberName(depName)
+  const posts = [...(board ?? [])].sort((a: any, b: any) => Number(a?.seq || 0) - Number(b?.seq || 0))
+  const donePost = posts.find((p: any) => cleanMemberName(p?.from) === dep && isDoneText(p?.text))
+  if (donePost) {
+    return {
+      satisfied: true,
+      seq: Number(donePost.seq) || 0,
+      snippet: String(donePost.text ?? "").slice(0, 120),
+      viaStatus: false,
+    }
+  }
+  const member = state?.members?.[dep]
+  if (member && member.status === "done") {
+    return { satisfied: true, seq: Number(member.lastPostSeq || 0) || 0, snippet: "", viaStatus: true }
+  }
+  return { satisfied: false, seq: 0, snippet: "", viaStatus: false }
+}
+
+export function blockedStatusInfo(
+  state: any,
+  board: any[] | undefined,
+  memberName: string,
+): { dependsOn: string[]; blockedBy: string[]; deadlock: boolean } {
+  const name = cleanMemberName(memberName)
+  const member = state?.members?.[name]
+  const storedDeps = Array.isArray(member?.dependsOn)
+    ? member.dependsOn.map((d: any) => cleanMemberName(d)).filter((d: string) => !!d)
+    : []
+  if (!member || member.status !== "blocked" || storedDeps.length === 0) {
+    return { dependsOn: storedDeps, blockedBy: [], deadlock: false }
+  }
+  const posts = board ?? []
+  const blockedBy = storedDeps.filter((dep: string) => !depSatisfaction(state, posts, dep).satisfied)
+  const deadlock = storedDeps.some((dep: string) => {
+    const depMember = state?.members?.[dep]
+    return (
+      !depMember ||
+      !!depMember.killed ||
+      depMember.status === "killed" ||
+      depMember.status === "failed"
+    )
+  })
+  return { dependsOn: storedDeps, blockedBy, deadlock }
+}
+
+export function mentionTokenMatchesMember(tokenRaw: unknown, memberName: string, member: any): boolean {
+  const token = cleanMemberName(tokenRaw)
+  if (!token) return false
+  const name = cleanMemberName(memberName)
+  if (token === name) return true
+  if (member?.memberId && token === String(member.memberId)) return true
+  if (member?.group && token === String(member.group)) return true
+  if (token.endsWith("*") && name.startsWith(token.slice(0, -1))) return true
+  return false
+}
+
+export type ResolvedMentionTarget = {
+  name: string
+  sessionID: string
+  generation: number
+  blocked: boolean
+  memberId: string | null
+  group: string | null
+}
+
+function mentionCandidate(state: any, memberName: string, member: any): ResolvedMentionTarget | undefined {
+  if (!member) return undefined
+  const sessionID = String(member.sessionID || "")
+  if (!sessionID) return undefined
+  if (
+    member.killed ||
+    member.status === "killed" ||
+    member.status === "failed" ||
+    member.status === "pending" ||
+    member.status === "done"
+  ) {
+    return undefined
+  }
+  return {
+    name: memberName,
+    sessionID,
+    generation: Number(member.generation || 0) || 0,
+    blocked: member.status === "blocked",
+    memberId: member.memberId || null,
+    group: member.group ?? null,
+  }
+}
+
+export function resolveMentionTargets(
+  state: any,
+  senderSessionID: any,
+  mentions: any,
+): { targets: ResolvedMentionTarget[]; unresolved: string[] } {
+  if (Array.isArray(senderSessionID) && typeof mentions === "string") {
+    const swapped = senderSessionID
+    senderSessionID = mentions
+    mentions = swapped
+  }
+  if (typeof mentions === "string") mentions = [mentions]
+  if (!Array.isArray(mentions)) mentions = []
+  const targets: ResolvedMentionTarget[] = []
+  const seenSessions = new Set<string>()
+  const unresolved: string[] = []
+  const sender = String(senderSessionID || "")
+  const members = state?.members ?? {}
+  const pushTarget = (candidate: ResolvedMentionTarget | undefined) => {
+    if (!candidate) return false
+    if (candidate.sessionID === sender) return false
+    if (seenSessions.has(candidate.sessionID)) return false
+    seenSessions.add(candidate.sessionID)
+    targets.push(candidate)
+    return true
+  }
+  for (const rawToken of mentions ?? []) {
+    const token = cleanMemberName(rawToken)
+    if (!token) continue
+    if (token === "all") {
+      for (const [memberName, memberValue] of Object.entries(members)) {
+        const member = memberValue as any
+        if (!isLiveMember(member)) continue
+        pushTarget(mentionCandidate(state, memberName, member))
+      }
+      continue
+    }
+    if (token === "coordinator" || token === "swarm-coordinator") {
+      const coordinatorSessionID = String(state?.coordinatorSessionID || "")
+      if (!coordinatorSessionID) {
+        unresolved.push(token)
+        continue
+      }
+      if (coordinatorSessionID !== sender && !seenSessions.has(coordinatorSessionID)) {
+        seenSessions.add(coordinatorSessionID)
+        targets.push({
+          name: "coordinator",
+          sessionID: coordinatorSessionID,
+          generation: 0,
+          blocked: false,
+          memberId: null,
+          group: null,
+        })
+      }
+      continue
+    }
+    let matchedAny = false
+    let killedOnly = true
+    const consider = (candidate: ResolvedMentionTarget | undefined, matched: boolean) => {
+      if (matched) matchedAny = true
+      if (candidate) {
+        killedOnly = false
+        pushTarget(candidate)
+      }
+    }
+    const byName = members[token]
+    if (byName) consider(mentionCandidate(state, token, byName), true)
+    for (const [memberName, memberValue] of Object.entries(members)) {
+      const member = memberValue as any
+      if (member?.memberId && String(member.memberId) === token && memberName !== token) {
+        consider(mentionCandidate(state, memberName, member), true)
+      }
+    }
+    for (const [memberName, memberValue] of Object.entries(members)) {
+      const member = memberValue as any
+      if (member?.group && String(member.group) === token && isLiveMember(member) && member.status !== "blocked") {
+        consider(mentionCandidate(state, memberName, member), true)
+      }
+    }
+    if (token.endsWith("*")) {
+      const prefix = token.slice(0, -1)
+      for (const [memberName, memberValue] of Object.entries(members)) {
+        if (!memberName.startsWith(prefix)) continue
+        const member = memberValue as any
+        if (!isLiveMember(member)) continue
+        consider(mentionCandidate(state, memberName, member), true)
+      }
+    }
+    if (!matchedAny || killedOnly) unresolved.push(token)
+  }
+  return { targets, unresolved }
+}
+
+export function validateDependsOn(a: any, b: any, c?: any): { ok: true; dependsOn: string[] } | { ok: false; error: string } {
+  if (typeof a === "string" && Array.isArray(b) && c && typeof c === "object") {
+    return normalizeDependsOn(c, a, b)
+  }
+  return normalizeDependsOn(a, b, c)
+}
+
+export function buildMemberRecord(...args: any[]): any {
+  let opts: Record<string, any> = {}
+  for (const arg of args) {
+    if (!arg || typeof arg !== "object" || Array.isArray(arg)) continue
+    if ("members" in arg && ("coordinatorSessionID" in arg || "lastSeq" in arg)) continue
+    opts = { ...opts, ...arg }
+  }
+  const brief = String(opts.brief ?? "").slice(0, 20000)
+  const now = Number(opts.pendingSince || opts.lastSeenAt || Date.now()) || Date.now()
+  return {
+    sessionID: String(opts.sessionID || ""),
+    owner: String(opts.owner || ""),
+    agent: String(opts.agent || ""),
+    requestedAgent: String(opts.requestedAgent || ""),
+    model: opts.model ?? null,
+    requestedModel: opts.requestedModel ?? opts.model ?? null,
+    brief,
+    pendingBrief: String(opts.pendingBrief ?? brief),
+    dependsOn: Array.isArray(opts.dependsOn) ? opts.dependsOn.map((d: any) => cleanMemberName(d)).filter((d: string) => !!d) : [],
+    group: typeof opts.group === "string" && opts.group.trim() ? opts.group.trim() : null,
+    memberId: typeof opts.memberId === "string" && opts.memberId ? opts.memberId : null,
+    status: String(opts.status || "pending"),
+    generation: Number(opts.generation || 0) || 1,
+    killed: !!opts.killed,
+    pendingSince: now,
+    lastSeenAt: now,
+    lastPostSeq: Number(opts.lastPostSeq || 0) || 0,
+    modelApplied: !!opts.modelApplied,
+    modelError: String(opts.modelError || ""),
+  }
+}
+
+export function depSatisfied(a: any, b: any, c?: any): boolean {
+  if (typeof a === "string") return depSatisfaction(b, c ?? [], a).satisfied
+  return depSatisfaction(a, b ?? [], String(c || "")).satisfied
+}
+
+export function unsatisfiedDeps(state: any, board: any[] | undefined, depsOrMember: any): string[] {
+  let deps: string[] = []
+  if (Array.isArray(depsOrMember)) {
+    deps = depsOrMember.map((d: any) => cleanMemberName(d)).filter((d: string) => !!d)
+  } else if (typeof depsOrMember === "string") {
+    const member = state?.members?.[cleanMemberName(depsOrMember)]
+    deps = Array.isArray(member?.dependsOn) ? member.dependsOn.map((d: any) => cleanMemberName(d)).filter((d: string) => !!d) : []
+  } else if (depsOrMember && typeof depsOrMember === "object") {
+    deps = Array.isArray(depsOrMember.dependsOn)
+      ? depsOrMember.dependsOn.map((d: any) => cleanMemberName(d)).filter((d: string) => !!d)
+      : []
+  }
+  return deps.filter((dep: string) => !depSatisfaction(state, board ?? [], dep).satisfied)
+}
+
+export type UnlockableMember = {
+  name: string
+  sessionID: string
+  generation: number
+  dependsOn: string[]
+  pendingBrief: string
+  summaryLines: string[]
+  checks: Array<{ dep: string; satisfied: boolean; seq: number; snippet: string; viaStatus: boolean }>
+  text: string
+}
+
+export function findUnlockable(state: any, board: any[]): UnlockableMember[] {
+  const out: UnlockableMember[] = []
+  const posts = board ?? []
+  for (const [memberName, memberValue] of Object.entries(state?.members ?? {})) {
+    const member = memberValue as any
+    if (!member || member.status !== "blocked") continue
+    const deps = Array.isArray(member.dependsOn)
+      ? member.dependsOn.map((d: any) => cleanMemberName(d)).filter((d: string) => !!d)
+      : []
+    if (deps.length === 0) continue
+    const checks = deps.map((dep: string) => ({ dep, ...depSatisfaction(state, posts, dep) }))
+    if (!checks.every((c: any) => c.satisfied)) continue
+    const summaryLines = checks.map((c: any) => `@${c.dep} DONE at seq ${c.seq}: ${c.snippet}`)
+    const pendingBrief = String(member.pendingBrief ?? member.brief ?? "")
+    out.push({
+      name: memberName,
+      sessionID: String(member.sessionID || ""),
+      generation: Number(member.generation || 0) || 0,
+      dependsOn: deps,
+      pendingBrief,
+      summaryLines,
+      checks,
+      text: `${pendingBrief}\n\nDependencies complete:\n${summaryLines.join("\n")}`,
+    })
+  }
+  return out
+}
+
+export function isDeadlocked(state: any, memberName: string): boolean {
+  return blockedStatusInfo(state, [], memberName).deadlock
 }
 
 function buildExportMarkdown(state: any, board: any[]): string {

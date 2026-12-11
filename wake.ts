@@ -3,7 +3,7 @@
  * formatting, and hardened dispatch with coalescing and a pending-wake outbox.
  */
 
-import { memberBySession, readBoard, readState, withQueue, writeState } from "./store.ts"
+import { memberBySession, mentionTokenMatchesMember, readBoard, readState, withQueue, writeState } from "./store.ts"
 
 /** Plain @name tokens, ignoring the @ inside email-like strings. */
 export function parseMentions(text: string, explicit: any): string[] {
@@ -11,7 +11,7 @@ export function parseMentions(text: string, explicit: any): string[] {
   if (Array.isArray(explicit)) {
     for (const m of explicit) if (typeof m === "string" && m.trim()) out.add(m.trim().replace(/^@/, ""))
   }
-  const re = /(^|[^\w.])@([A-Za-z0-9_.-]+)/g
+  const re = /(^|[^\w.])@([A-Za-z0-9_.-]+\*?)/g
   let match: RegExpExecArray | null
   while ((match = re.exec(text || ""))) out.add(match[2].replace(/[.,;:!?]+$/, ""))
   return [...out]
@@ -32,6 +32,8 @@ interface DispatchWakeOptions {
   enqueueOnFailure?: boolean
   /** Optional fresh state snapshot for liveness/generation/coalesce checks; falls back to a fresh read. */
   snapshotState?: any
+  /** Internal: unlock dispatch for a dependency-blocked member passes true to bypass the blocked skip. */
+  allowBlocked?: boolean
 }
 
 interface DispatchWakeResult {
@@ -111,10 +113,13 @@ function waiterMatchesPost(
   targetName: string,
   postFrom: string | undefined,
   postMentions: any[] | undefined,
+  targetMember?: any,
 ): boolean {
   if (postMentions !== undefined) {
     const mentions = (postMentions || []).map((m: any) => cleanWaiterName(m))
-    const named = targetName ? mentions.includes(targetName) : false
+    const named = targetName
+      ? mentions.some((token: string) => mentionTokenMatchesMember(token, targetName, targetMember))
+      : false
     if (!mentions.includes("all") && !named) return false
   }
   if (waiter.fromFilter !== undefined) {
@@ -336,6 +341,16 @@ export async function dispatchWake(
         resolvedSessionID = coordinatorSessionID
       } else {
         member = state.members?.[targetName]
+        if (!member) {
+          for (const [memberName, memberValue] of Object.entries(state.members ?? {})) {
+            const candidate = memberValue as any
+            if (candidate?.memberId && String(candidate.memberId) === targetName) {
+              member = candidate
+              targetName = memberName
+              break
+            }
+          }
+        }
         if (!member) return staleResult()
         resolvedSessionID = String(member.sessionID || "")
       }
@@ -365,6 +380,9 @@ export async function dispatchWake(
       }
       if (resolvedSessionID && resolvedSessionID !== sessionID) {
         return staleResult()
+      }
+      if (member.status === "blocked" && !opts.allowBlocked) {
+        return { delivered: false, reason: "blocked", status: "blocked", error: "blocked wake target", wakeId }
       }
     }
 
@@ -415,7 +433,7 @@ export async function dispatchWake(
             }
           }
         }
-        if (waiterMatchesPost(waiter, targetName, postFrom, postMentions)) {
+        if (waiterMatchesPost(waiter, targetName, postFrom, postMentions, member)) {
           await recordLastWake(ctx, swarmId, sessionID, seq, wakeId).catch(() => {})
           return {
             delivered: true,

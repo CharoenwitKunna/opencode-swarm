@@ -6,12 +6,17 @@
 import { promises as fs } from "node:fs"
 import { join } from "node:path"
 import { workerBrief } from "./protocol.ts"
-import { boardMaxOf, config, copySwarmPosts, cursorOf, exportSnapshot, initSwarm, isLiveMember, memberBySession, migrateLegacyBoard, mirrorPost, newId, putPost, readBoard, readState, redactSessionID, resolveTarget, senderName, splitModel, storageRemove, swarmDir, truncateTitle, withQueue, writeState } from "./store.ts"
+import { boardMaxOf, buildMemberRecord, config, copySwarmPosts, cursorOf, exportSnapshot, findUnlockable, initSwarm, isLiveMember, memberBySession, migrateLegacyBoard, mirrorPost, newId, newMemberIdForState, putPost, readBoard, readState, redactSessionID, resolveMentionTargets, senderName, splitModel, storageRemove, swarmDir, truncateTitle, unsatisfiedDeps, validateDependsOn, withQueue, writeState } from "./store.ts"
 import { dispatchWake, formatWakeText, parseMentions } from "./wake.ts"
 import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, TOOL_OPTIONS } from "./tools-shared.ts"
 
 function rosterOf(state: any): string[] {
   return Object.keys(state?.members ?? {})
+}
+
+function cleanNameList(raw: any): string[] {
+  if (!Array.isArray(raw)) return []
+  return raw.map((d: any) => String(d).trim().replace(/^@/, "")).filter(Boolean)
 }
 
 const DEFAULT_GRACE_MS = 120000
@@ -33,8 +38,20 @@ async function migrateLegacyIfPresent(ctx: any, swarmId: string, state?: any): P
   if (legacyPresent) await migrateLegacyBoard(ctx, swarmId, state)
 }
 
-type WakeTarget = { name: string; sessionID: string; generation: number }
-type DispatchResult = { status: "woken" | "failed" | "skipped" | "coalesced"; skipped: number; coalesced: number }
+type WakeTarget = {
+  name: string
+  sessionID: string
+  generation: number
+  memberId?: string | null
+  blocked?: boolean
+  group?: string | null
+}
+type DispatchResult = {
+  status: "woken" | "failed" | "skipped" | "coalesced" | "blocked"
+  skipped: number
+  coalesced: number
+  skippedBlocked?: number
+}
 
 // wake.ts dispatchWake returns { delivered, coalesced?, suppressed?, status?, reason? }:
 // status "woken" on delivery, "coalesced"/"suppressed" on coalesced paths,
@@ -43,6 +60,9 @@ type DispatchResult = { status: "woken" | "failed" | "skipped" | "coalesced"; sk
 function parseDispatchResult(raw: any): DispatchResult {
   if (raw?.coalesced === true || raw?.suppressed === true || raw?.status === "coalesced" || raw?.status === "suppressed") {
     return { status: "coalesced", skipped: 0, coalesced: 1 }
+  }
+  if (raw?.reason === "blocked" || raw?.status === "blocked") {
+    return { status: "blocked", skipped: 0, coalesced: 0, skippedBlocked: 1 }
   }
   if (raw?.status === "stale") {
     return { status: "skipped", skipped: 1, coalesced: 0 }
@@ -167,7 +187,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
 
   editor.add({
     name: "spawn",
-    description: "Create a child session for a swarm member and post its briefing to the board.",
+    description: "Create a child session for a swarm member and post its briefing to the board. Optional dependsOn (member names) keeps the member blocked until each dep posts DONE; optional group enables @group addressing.",
     input: {
       type: "object",
       properties: {
@@ -176,6 +196,8 @@ export function registerWriteTools(ctx: any, editor: any): void {
         agent: { type: "string" },
         model: {},
         brief: { type: "string" },
+        dependsOn: { type: "array", items: { type: "string" } },
+        group: { type: "string" },
       },
       required: ["swarmId", "name"],
       additionalProperties: false,
@@ -208,6 +230,11 @@ export function registerWriteTools(ctx: any, editor: any): void {
         }
         const requestedModel = input.model ?? null
         const callerSessionID = String(context?.sessionID || "")
+        const groupValue =
+          typeof input.group === "string" && input.group.trim()
+            ? input.group.trim().replace(/^@/, "")
+            : null
+        let validatedDependsOn: string[] = cleanNameList(input.dependsOn)
         // Reserve: persist a pending record inside the queue before creating anything.
         const reserve = await withQueue(swarmId, async () => {
           const state = await readState(ctx, swarmId)
@@ -242,9 +269,32 @@ export function registerWriteTools(ctx: any, editor: any): void {
               error: `swarm.spawn error: maxMembers limit (${maxMembers}) reached for ${swarmId}; cannot spawn ${name}.`,
             }
           }
+          const validation: any = validateDependsOn(state.members ?? {}, name, input.dependsOn)
+          const depError: string | null =
+            typeof validation === "string"
+              ? validation
+              : validation && validation.ok === false
+                ? String(validation.error || "invalid dependsOn")
+                : null
+          if (depError) {
+            return {
+              ok: false as const,
+              code: "invalid_input" as const,
+              error: `swarm.spawn error: ${depError}`,
+            }
+          }
+          validatedDependsOn =
+            validation && validation.ok === true && Array.isArray(validation.dependsOn)
+              ? cleanNameList(validation.dependsOn)
+              : cleanNameList(input.dependsOn)
           const generation = existing ? Number(existing.generation || 0) + 1 : 1
           state.members = state.members ?? {}
-          state.members[name] = {
+          const pendingSince = Date.now()
+          const memberId = newMemberIdForState(state)
+          const record: any = buildMemberRecord({
+            memberId,
+            group: groupValue,
+            dependsOn: validatedDependsOn,
             sessionID: "",
             owner: callerSessionID,
             agent,
@@ -252,23 +302,34 @@ export function registerWriteTools(ctx: any, editor: any): void {
             model: requestedModel,
             requestedModel,
             brief,
+            pendingBrief: brief,
             status: "pending",
             generation,
             killed: false,
-            pendingSince: Date.now(),
-            lastSeenAt: Date.now(),
+            pendingSince,
+            lastSeenAt: pendingSince,
             lastPostSeq: 0,
             modelApplied: false,
             modelError: "",
-          }
+          })
+          record.memberId = record.memberId || memberId
+          record.group = groupValue
+          record.dependsOn = validatedDependsOn
+          record.pendingBrief = String(record.pendingBrief ?? brief)
+          record.status = "pending"
+          state.members[name] = record
           await writeState(ctx, swarmId, state)
           return {
             ok: true as const,
             generation,
             parentID: state.coordinatorSessionID || callerSessionID,
+            memberId: record.memberId,
+            group: groupValue,
+            dependsOn: [...validatedDependsOn],
           }
         })
-        if (!reserve.ok) return errResult(errorCodeFor(reserve.error), reserve.error)
+        if (!reserve.ok)
+          return errResult((reserve as any).code || errorCodeFor(reserve.error), reserve.error)
         const markFailed = async (errText: string) => {
           await withQueue(swarmId, async () => {
             const fresh = await readState(ctx, swarmId)
@@ -387,12 +448,15 @@ export function registerWriteTools(ctx: any, editor: any): void {
             return { ok: false as const, reason }
           }
           member.sessionID = sessionID
-          member.status = "running"
           member.agent = agent
           member.requestedAgent = requestedAgent
           member.model = requestedModel
           member.requestedModel = requestedModel
           member.brief = brief
+          member.pendingBrief = String(member.pendingBrief ?? brief)
+          member.group = groupValue
+          member.dependsOn = [...validatedDependsOn]
+          member.memberId = member.memberId || (reserve as any).memberId || null
           member.modelApplied = modelApplied
           member.modelError = modelError
           member.killed = false
@@ -400,10 +464,27 @@ export function registerWriteTools(ctx: any, editor: any): void {
           member.lastPostSeq = 0
           delete member.cursor
           delete member.error
+          let blocked = false
+          let unsatisfied: string[] = []
+          if (member.dependsOn.length > 0) {
+            const boardNow = await readBoard(ctx, swarmId, state)
+            unsatisfied = unsatisfiedDeps(state, boardNow, name) || []
+            blocked = unsatisfied.length > 0
+          }
+          member.status = blocked ? "blocked" : "running"
           state.cursors = state.cursors ?? {}
           state.cursors[sessionID] = 0
           await writeState(ctx, swarmId, state)
-          return { ok: true as const, roster: rosterOf(state), generation: reserve.generation }
+          return {
+            ok: true as const,
+            roster: rosterOf(state),
+            generation: reserve.generation,
+            blocked,
+            memberId: member.memberId || null,
+            group: member.group ?? null,
+            dependsOn: [...member.dependsOn],
+            unsatisfiedDeps: unsatisfied,
+          }
         })
         if (!finalize.ok) {
           try {
@@ -424,20 +505,29 @@ export function registerWriteTools(ctx: any, editor: any): void {
         let briefDelivered = true
         let briefError = ""
         let briefDispatch: DispatchResult = { status: "failed", skipped: 0, coalesced: 0 }
-        try {
-          const raw = await dispatchWake(ctx, {
-            swarmId,
-            targetName: name,
-            sessionID,
-            generation: finalize.generation,
-            kind: "brief",
-            text: `${workerBrief(swarmId, name, brief, finalize.roster)} wakeId:${swarmId}/brief/${name}/${finalize.generation}`,
-          })
-          briefDispatch = parseDispatchResult(raw)
-        } catch {}
+        const spawnBlocked = !!finalize.blocked
+        if (spawnBlocked) {
+          briefDelivered = false
+          briefDispatch = { status: "blocked", skipped: 0, coalesced: 0, skippedBlocked: 1 }
+        } else {
+          try {
+            const raw = await dispatchWake(ctx, {
+              swarmId,
+              targetName: name,
+              sessionID,
+              generation: finalize.generation,
+              kind: "brief",
+              text: `${workerBrief(swarmId, name, brief, finalize.roster)} wakeId:${swarmId}/brief/${name}/${finalize.generation}`,
+            })
+            briefDispatch = parseDispatchResult(raw)
+          } catch {}
+        }
         if (briefDispatch.status === "failed") {
           briefDelivered = false
           briefError = "brief wake dispatch failed"
+        } else if (briefDispatch.status === "blocked") {
+          briefDelivered = false
+          briefError = "blocked"
         }
         const detail: Record<string, any> = {
           name,
@@ -447,8 +537,16 @@ export function registerWriteTools(ctx: any, editor: any): void {
           modelApplied,
           modelError,
           generation: finalize.generation,
+          memberId: finalize.memberId ?? null,
+          blocked: spawnBlocked || briefDispatch.status === "blocked",
+          group: finalize.group ?? groupValue,
+          dependsOn: finalize.dependsOn ?? [...validatedDependsOn],
         }
         if (briefError) detail.briefError = briefError
+        if (detail.blocked) {
+          detail.detail = "blocked"
+          detail.reason = "blocked"
+        }
         return okResult(detail)
       } catch (e) {
         return errFrom(e, "swarm.spawn error: ")
@@ -496,6 +594,17 @@ export function registerWriteTools(ctx: any, editor: any): void {
         if (unavailable) {
           return okResult({ swarmId, name, sessionID, briefDelivered: false })
         }
+        if (member.status === "blocked") {
+          return okResult({
+            swarmId,
+            name,
+            sessionID,
+            briefDelivered: false,
+            detail: "blocked",
+            reason: "blocked",
+            blocked: true,
+          })
+        }
         let briefDelivered = true
         let briefError = ""
         let briefDispatch: DispatchResult = { status: "failed", skipped: 0, coalesced: 0 }
@@ -513,9 +622,17 @@ export function registerWriteTools(ctx: any, editor: any): void {
         if (briefDispatch.status === "failed") {
           briefDelivered = false
           briefError = "brief wake dispatch failed"
+        } else if (briefDispatch.status === "blocked") {
+          briefDelivered = false
+          briefError = "blocked"
         }
         const detail: Record<string, any> = { swarmId, name, sessionID, briefDelivered }
         if (briefError) detail.briefError = briefError
+        if (briefDispatch.status === "blocked") {
+          detail.detail = "blocked"
+          detail.reason = "blocked"
+          detail.blocked = true
+        }
         return okResult(detail)
       } catch (e) {
         return errFrom(e, "swarm.rebrief error: ")
@@ -579,40 +696,48 @@ export function registerWriteTools(ctx: any, editor: any): void {
           await migrateLegacyIfPresent(ctx, swarmId, state)
           const board = await readBoard(ctx, swarmId, state)
           const resolveMentions = (list: string[]) => {
-            const targets: Array<{ name: string; sessionID: string; generation: number }> = []
+            const targets: WakeTarget[] = []
             const seenSessions = new Set<string>()
             const unresolved: string[] = []
+            let skippedBlocked = 0
             for (const raw of list) {
-              const mentionName = String(raw || "").replace(/^@/, "")
-              if (mentionName === "all") {
-                for (const [memberName, member] of Object.entries(state.members ?? {})) {
-                  if (!isLiveMember(member)) continue
-                  const sid = String((member as any).sessionID)
-                  if (sid === sender || seenSessions.has(sid)) continue
-                  seenSessions.add(sid)
-                  targets.push({
-                    name: memberName,
-                    sessionID: sid,
-                    generation: Number((member as any).generation || 0) || 0,
-                  })
-                }
-                continue
-              }
-              const target = resolveTarget(state, mentionName)
-              if (!target || target.killed || !target.sessionID) {
+              const mentionName = String(raw || "").replace(/^@/, "").trim()
+              if (!mentionName) continue
+              // Per-token call; store returns {targets, unresolved} for
+              // (state, senderSessionID, mentions). An empty expansion that
+              // the store did not flag (sender-only match) stays resolved.
+              const resolvedToken: any = resolveMentionTargets(state, sender, [mentionName])
+              const expanded: any[] = Array.isArray(resolvedToken)
+                ? resolvedToken
+                : Array.isArray(resolvedToken?.targets)
+                  ? resolvedToken.targets
+                  : []
+              const tokenUnresolved = Array.isArray(resolvedToken)
+                ? expanded.length === 0
+                : Array.isArray(resolvedToken?.unresolved)
+                  ? resolvedToken.unresolved.map((t: any) => String(t).replace(/^@/, "")).includes(mentionName)
+                  : expanded.length === 0
+              if (tokenUnresolved) {
                 unresolved.push(mentionName)
                 continue
               }
-              if (target.sessionID === sender) continue
-              if (seenSessions.has(target.sessionID)) continue
-              seenSessions.add(target.sessionID)
-              targets.push({
-                name: mentionName,
-                sessionID: target.sessionID,
-                generation: target.generation ?? 0,
-              })
+              for (const target of expanded) {
+                const sid = String(target?.sessionID || "")
+                if (!sid || sid === sender || seenSessions.has(sid)) continue
+                seenSessions.add(sid)
+                const entry: WakeTarget = {
+                  name: String(target.name || mentionName),
+                  sessionID: sid,
+                  generation: Number(target.generation || 0) || 0,
+                  memberId: target.memberId ?? null,
+                  blocked: !!target.blocked,
+                  group: target.group ?? null,
+                }
+                if (entry.blocked) skippedBlocked += 1
+                else targets.push(entry)
+              }
             }
-            return { targets, unresolved }
+            return { targets, unresolved, skippedBlocked }
           }
           if (postId) {
             if (!state.postIds || typeof state.postIds !== "object") state.postIds = {}
@@ -633,8 +758,10 @@ export function registerWriteTools(ctx: any, editor: any): void {
                 from,
                 post: existingPost,
                 mentions: existingMentions,
-                targets: [] as Array<{ name: string; sessionID: string; generation: number }>,
+                targets: [] as WakeTarget[],
                 unresolved: resolvedExisting.unresolved,
+                skippedBlocked: resolvedExisting.skippedBlocked,
+                unlocks: [] as any[],
                 closing,
               }
             }
@@ -651,8 +778,10 @@ export function registerWriteTools(ctx: any, editor: any): void {
                 from,
                 post: existing,
                 mentions: existingMentions,
-                targets: [] as Array<{ name: string; sessionID: string; generation: number }>,
+                targets: [] as WakeTarget[],
                 unresolved: resolved.unresolved,
+                skippedBlocked: resolved.skippedBlocked,
+                unlocks: [] as any[],
                 closing,
               }
             }
@@ -677,12 +806,39 @@ export function registerWriteTools(ctx: any, editor: any): void {
             const postIdKeys = Object.keys(state.postIds)
             for (let i = 0; i < postIdKeys.length - 512; i++) delete state.postIds[postIdKeys[i]]
           }
-          await writeState(ctx, swarmId, state)
           const resolved = resolveMentions(mentions)
           const coordinatorSessionID = String(state.coordinatorSessionID || "")
           const targets = closing
             ? resolved.targets.filter((t) => !!coordinatorSessionID && t.sessionID === coordinatorSessionID)
             : resolved.targets
+          const boardWithPost = [...board, post]
+          const unlocks: Array<{
+            name: string
+            sessionID: string
+            generation: number
+            memberId: string | null
+            pendingBrief: string
+            summaryLines: string[]
+          }> = []
+          for (const unlockable of findUnlockable(state, boardWithPost) as any[]) {
+            const unlockName = String(unlockable?.name || "")
+            const unlockMember = unlockName ? state.members?.[unlockName] : undefined
+            if (!unlockMember || unlockMember.status !== "blocked") continue
+            unlockMember.status = "running"
+            unlocks.push({
+              name: unlockName,
+              sessionID: String(unlockable.sessionID || unlockMember.sessionID || ""),
+              generation: Number(unlockable.generation ?? unlockMember.generation ?? 0) || 0,
+              memberId: unlockable.memberId ?? unlockMember.memberId ?? null,
+              pendingBrief: String(
+                unlockable.pendingBrief ?? unlockMember.pendingBrief ?? unlockMember.brief ?? "",
+              ),
+              summaryLines: Array.isArray(unlockable.summaryLines)
+                ? unlockable.summaryLines.map((s: any) => String(s))
+                : [],
+            })
+          }
+          await writeState(ctx, swarmId, state)
           return {
             ok: true as const,
             deduped: false,
@@ -692,6 +848,8 @@ export function registerWriteTools(ctx: any, editor: any): void {
             mentions,
             targets,
             unresolved: resolved.unresolved,
+            skippedBlocked: resolved.skippedBlocked,
+            unlocks,
             closing,
           }
         })
@@ -710,6 +868,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
         const failed: string[] = []
         let skipped = 0
         let coalesced = 0
+        let skippedBlocked = Number((committed as any).skippedBlocked || 0) || 0
         const effectiveWake = !committed.deduped
         if (effectiveWake && committed.targets.length > 0) {
           const snapshotState = await readState(ctx, swarmId).catch(() => undefined)
@@ -739,9 +898,31 @@ export function registerWriteTools(ctx: any, editor: any): void {
             else if (outcome.status === "skipped") skipped += 1
             if (outcome.coalesced > 0) coalesced += outcome.coalesced
             else if (outcome.status === "coalesced") coalesced += 1
+            if ((outcome.skippedBlocked || 0) > 0) skippedBlocked += Number(outcome.skippedBlocked)
+            else if (outcome.status === "blocked") skippedBlocked += 1
             if (outcome.status === "failed") failed.push(target.name)
-            else if (outcome.status !== "skipped" && outcome.status !== "coalesced") woken.push(target.name)
+            else if (outcome.status !== "skipped" && outcome.status !== "coalesced" && outcome.status !== "blocked")
+              woken.push(target.name)
           })
+        }
+        const unlocked: string[] = []
+        if (effectiveWake && Array.isArray((committed as any).unlocks)) {
+          for (const unlock of (committed as any).unlocks as any[]) {
+            unlocked.push(String(unlock.name))
+            try {
+              const summaryLines: string[] = Array.isArray(unlock.summaryLines)
+                ? unlock.summaryLines.map((s: any) => String(s))
+                : []
+              await dispatchWake(ctx, {
+                swarmId,
+                targetName: String(unlock.name),
+                sessionID: String(unlock.sessionID || ""),
+                generation: Number(unlock.generation || 0) || 0,
+                kind: "brief",
+                text: `${unlock.pendingBrief}\n\nDependencies complete:\n${summaryLines.join("\n")}`,
+              })
+            } catch {}
+          }
         }
         const result: Record<string, any> = {
           seq,
@@ -752,6 +933,8 @@ export function registerWriteTools(ctx: any, editor: any): void {
           mirrorError,
           skipped,
           coalesced,
+          skippedBlocked,
+          unlocked,
         }
         if (committed.deduped) result.deduped = true
         if (postId) result.postId = postId

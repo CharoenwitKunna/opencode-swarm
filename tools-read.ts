@@ -3,7 +3,7 @@
  * and export registrations.
  */
 
-import { boardMax, boardMaxOf, config, cursorOf, derivedMemberState, effectiveStartSeq, exportSnapshot, lastWakeSeqOf, projectHash, readBoard, readState, redactSessionID, scanAll, senderName, swarmDir, timeMsOf, withQueue, writeState } from "./store.ts"
+import { boardMax, boardMaxOf, config, cursorOf, derivedMemberState, effectiveStartSeq, exportSnapshot, lastWakeSeqOf, projectHash, readBoard, readState, redactSessionID, scanAll, senderName, swarmDir, timeMsOf, unsatisfiedDeps, withQueue, writeState } from "./store.ts"
 import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, TOOL_OPTIONS } from "./tools-shared.ts"
 import { registerActiveWaiter, unregisterActiveWaiter } from "./wake.ts"
 
@@ -296,6 +296,7 @@ export function registerReadTools(ctx: any, editor: any): void {
             `swarm.status error: ${redactSessionID(caller)} is not the coordinator or a live member of ${String(input.swarmId || "")}.`,
           )
         }
+        const board = await readBoard(ctx, String(input.swarmId || ""), state)
         const boardMaxValue = boardMax(state)
         const lastSeq = boardMaxValue
         const stallMs = config(ctx).stallMs
@@ -307,6 +308,27 @@ export function registerReadTools(ctx: any, editor: any): void {
           const lastSeenMs = timeMsOf(memberObj.lastSeenAt)
           const storedStatus = String(memberObj.status || "")
           const derived = derivedMemberState(memberObj, now, stallMs)
+          const dependsOn: string[] = Array.isArray(memberObj.dependsOn)
+            ? memberObj.dependsOn.map((d: any) => String(d).trim().replace(/^@/, "")).filter(Boolean)
+            : []
+          const depBlocked = storedStatus === "blocked"
+          const blockedBy: string[] = unsatisfiedDeps(state, board, memberName)
+          const deadlock =
+            depBlocked &&
+            dependsOn.some((dep: string) => {
+              let depMember: any = state.members?.[dep]
+              if (!depMember) {
+                for (const candidate of Object.values(state.members ?? {}) as any[]) {
+                  if (candidate?.memberId && String(candidate.memberId) === dep) depMember = candidate
+                }
+              }
+              return (
+                !depMember ||
+                !!depMember.killed ||
+                depMember.status === "killed" ||
+                depMember.status === "failed"
+              )
+            })
           members[memberName] = {
             sessionID: redactSessionID(memberObj.sessionID || ""),
             owner: redactSessionID(memberObj.owner || ""),
@@ -325,6 +347,11 @@ export function registerReadTools(ctx: any, editor: any): void {
             lastWakeSeq: lastWakeSeqOf(state, memberName, String(memberObj.sessionID || "")),
             modelApplied: !!memberObj.modelApplied,
             modelError: String(memberObj.modelError || ""),
+            memberId: memberObj.memberId || null,
+            group: memberObj.group ?? null,
+            dependsOn,
+            blockedBy,
+            deadlock,
           }
         }
         return okResult(
