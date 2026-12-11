@@ -5,10 +5,10 @@
 
 import { promises as fs } from "node:fs"
 import { join } from "node:path"
-import { workerBrief } from "./protocol.ts"
-import { backfillDoneSeqs, boardMaxOf, buildMemberRecord, clearDoneSeq, config, copySwarmPosts, createDepthForCaller, cursorOf, ensureDoneSeqs, exportSnapshot, findUnlockable, initSwarm, isLiveMember, isRepeatDone, memberBySession, migrateLegacyBoard, mirrorPost, newId, newMemberIdForState, normalizeDependsOn, putPost, readBoard, readState, recordDonePost, redactSessionID, resolveMentionTargets, scanAll, senderName, splitModel, storageRemove, swarmDir, truncateTitle, unsatisfiedDeps, withQueue, writeState } from "./store.ts"
-import { dispatchWake, formatWakeText, parseMentions } from "./wake.ts"
-import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, TOOL_OPTIONS } from "./tools-shared.ts"
+import { workerBrief } from "../protocol.ts"
+import { backfillDoneSeqs, boardMaxOf, buildMemberRecord, clearDoneSeq, config, copySwarmPosts, createDepthForCaller, cursorOf, ensureDoneSeqs, exportSnapshot, findUnlockable, initSwarm, isLiveMember, isRepeatDone, memberBySession, migrateLegacyBoard, mirrorPost, newId, newMemberIdForState, normalizeDependsOn, putPost, readBoard, readState, recordDonePost, redactSessionID, resolveMentionTargets, scanAll, senderName, splitModel, storageRemove, swarmDir, truncateTitle, unsatisfiedDeps, withQueue, writeState } from "../store.ts"
+import { dispatchWake, formatWakeText, parseMentions } from "../wake.ts"
+import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, TOOL_OPTIONS } from "./shared.ts"
 
 function rosterOf(state: any): string[] {
   return Object.keys(state?.members ?? {})
@@ -78,7 +78,7 @@ type DispatchResult = {
   skippedBlocked?: number
 }
 
-// wake.ts dispatchWake returns { delivered, coalesced?, suppressed?, status?, reason? }:
+// ../wake.ts dispatchWake returns { delivered, coalesced?, suppressed?, status?, reason? }:
 // status "woken" on delivery, "coalesced"/"suppressed" on coalesced paths,
 // "failed" on send errors (also enqueued to the outbox), and reason "stale"
 // when the target check rejects the wake. Stale rejection counts as skipped.
@@ -1098,7 +1098,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
             return { ok: true as const, status: "done" as const, graceMs, unreadMembers, targets: [] as WakeTarget[] }
           }
           // Pre-flip phase: capture live member targets and the unread
-          // warning, but do not flip status yet. wake.ts dispatchWake
+          // warning, but do not flip status yet. ../wake.ts dispatchWake
           // rejects member wakes while closing, so closing notices are
           // dispatched after this queue and only then is the flip queued.
           const targets: WakeTarget[] = []

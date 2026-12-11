@@ -10,13 +10,13 @@
 ## Source
 
 - [index.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/index.ts): plugin entry, /swarm command, wiring
-- [store.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/store.ts): state and per-post storage, mutation queue, cursors, member records, IDs
-- [wake.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/wake.ts): mention parsing and resolution, steer delivery, wake outbox
-- [watchdog.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/watchdog.ts): stall detection, nudges, pending-wake retries, close finalization
-- [protocol.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/protocol.ts): coordinator protocol and worker brief text
-- [tools-shared.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/tools-shared.ts): permission asserts and error envelope helpers
-- [tools-write.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/tools-write.ts): create, rename, spawn, rebrief, post, kill, close, reopen, adopt
-- [tools-read.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/tools-read.ts): board_read, wait_until_mention, status, list, export
+- [src/store.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/src/store.ts): state and per-post storage, mutation queue, cursors, member records, IDs
+- [src/wake.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/src/wake.ts): mention parsing and resolution, steer delivery, wake outbox
+- [src/watchdog.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/src/watchdog.ts): stall detection, nudges, pending-wake retries, close finalization
+- [src/protocol.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/src/protocol.ts): coordinator protocol and worker brief text
+- [src/tools/shared.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/src/tools/shared.ts): permission asserts and error envelope helpers
+- [src/tools/write.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/src/tools/write.ts): create, rename, spawn, rebrief, post, kill, close, reopen, adopt
+- [src/tools/read.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/src/tools/read.ts): board_read, wait_until_mention, status, list, export
 - [agents/swarm-worker.md](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/agents/swarm-worker.md): worker agent profile
 - [agents/swarm-verifier.md](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/agents/swarm-verifier.md): verifier agent profile
 - [agents/swarm-monitor.md](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/agents/swarm-monitor.md): monitor agent profile

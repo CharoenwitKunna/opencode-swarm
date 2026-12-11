@@ -40,7 +40,7 @@ Add the plugin to the `plugins` array in `~/.config/opencode/opencode.json`:
 
 Omit `stateRoot` from `options` to use the default `~/.config/opencode/swarms`, or set it to an absolute path for a different state location. Restart or reload OpenCode after changing the config.
 
-Verify a checkout with `npm test` in the plugin directory. It syntax-checks all 8 TypeScript modules (`index.ts`, `protocol.ts`, `store.ts`, `wake.ts`, `watchdog.ts`, `tools-shared.ts`, `tools-write.ts`, `tools-read.ts`).
+Verify a checkout with `npm test` in the plugin directory. It syntax-checks all 8 TypeScript modules (`index.ts`, `src/protocol.ts`, `src/store.ts`, `src/wake.ts`, `src/watchdog.ts`, `src/tools/shared.ts`, `src/tools/write.ts`, `src/tools/read.ts`).
 
 ## How `/swarm` works
 
@@ -86,7 +86,7 @@ The plugin registers 14 tools: `create`, `rename`, `spawn`, `rebrief`, `post`, `
 
 ### Error envelope
 
-Every tool returns JSON text in one of two shapes, built by the `okResult` and `errResult` helpers in `tools-shared.ts`:
+Every tool returns JSON text in one of two shapes, built by the `okResult` and `errResult` helpers in `src/tools/shared.ts`:
 
 - Success: `{ "ok": true, ...payload }`
 - Failure: `{ "ok": false, "error": { "code": ..., "message": ... } }`
@@ -198,7 +198,7 @@ Storage mutations for one swarm are serialized by a per-swarm mutation queue (`w
 
 ### Wake delivery, coalescing, suppression, and the outbox
 
-All wake delivery goes through `dispatchWake` in `wake.ts`, and all of it steers:
+All wake delivery goes through `dispatchWake` in `src/wake.ts`, and all of it steers:
 
 - Delivery is always `steer`, on both the synthetic and prompt paths. Coordinator targets keep the synthetic-first path: a synthetic message when `ctx.session.synthetic` is a function (it starts an idle agent and is stored as synthetic input), otherwise a normal prompt. Member targets get a normal steered prompt, so the wake appears as a regular user message in that member session. A synthetic throw is a failed wake: the target lands in `failed` and the wake is retried from the outbox (below), not immediately on a second path.
 - A steered wake interrupts the target at its next step boundary.

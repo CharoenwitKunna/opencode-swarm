@@ -9,13 +9,13 @@ Version 0.2.0. TypeScript ESM, no build step. OpenCode loads the `.ts` files dir
 | File | Contents |
 |---|---|
 | `index.ts` | Plugin entry: `/swarm` command, tool registration wiring, watchdog start |
-| `store.ts` | State and per-post board storage, mutation queue, cursors, member records, slug and ID generation |
-| `wake.ts` | Mention parsing and resolution, steering delivery, wake outbox and coalescing |
-| `watchdog.ts` | Stall detection, nudge dispatch, pending-wake retries, close-grace finalization |
-| `protocol.ts` | Coordinator protocol and worker brief text injected into sessions |
-| `tools-shared.ts` | Permission assert helper and the error envelope |
-| `tools-write.ts` | create, rename, spawn, rebrief, post, kill, close, reopen, adopt |
-| `tools-read.ts` | board_read, wait_until_mention, status, list, export |
+| `src/store.ts` | State and per-post board storage, mutation queue, cursors, member records, slug and ID generation |
+| `src/wake.ts` | Mention parsing and resolution, steering delivery, wake outbox and coalescing |
+| `src/watchdog.ts` | Stall detection, nudge dispatch, pending-wake retries, close-grace finalization |
+| `src/protocol.ts` | Coordinator protocol and worker brief text injected into sessions |
+| `src/tools/shared.ts` | Permission assert helper and the error envelope |
+| `src/tools/write.ts` | create, rename, spawn, rebrief, post, kill, close, reopen, adopt |
+| `src/tools/read.ts` | board_read, wait_until_mention, status, list, export |
 | `agents/` | Agent profiles to copy into `~/.config/opencode/agents/` on install |
 
 ## Invariants (do not redesign without discussion)
@@ -48,8 +48,8 @@ Version 0.2.0. TypeScript ESM, no build step. OpenCode loads the `.ts` files dir
 
 ## Adding a tool
 
-1. Register it in `tools-write.ts` or `tools-read.ts` with an `additionalProperties: false` schema.
+1. Register it in `src/tools/write.ts` or `src/tools/read.ts` with an `additionalProperties: false` schema.
 2. Wrap the permission assert so denials return the envelope with code `unauthorized`.
 3. Return through the shared envelope helpers, never raw strings.
-4. Add one row to the README tools table and one line to `protocol.ts` if the coordinator must know it exists.
+4. Add one row to the README tools table and one line to `src/protocol.ts` if the coordinator must know it exists.
 5. Run `npm test` and a live scratch smoke before committing.

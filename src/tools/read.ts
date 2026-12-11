@@ -3,9 +3,9 @@
  * and export registrations.
  */
 
-import { backfillDoneSeqs, boardMax, boardMaxOf, config, cursorOf, derivedMemberState, effectiveStartSeq, exportSnapshot, hasDoneSeqs, lastWakeSeqOf, projectHash, readBoard, readState, redactSessionID, scanAll, senderName, shapeBoardReadPost, swarmDir, timeMsOf, unsatisfiedDeps, withQueue, writeState } from "./store.ts"
-import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, TOOL_OPTIONS } from "./tools-shared.ts"
-import { registerActiveWaiter, unregisterActiveWaiter } from "./wake.ts"
+import { backfillDoneSeqs, boardMax, boardMaxOf, config, cursorOf, derivedMemberState, effectiveStartSeq, exportSnapshot, hasDoneSeqs, lastWakeSeqOf, projectHash, readBoard, readState, redactSessionID, scanAll, senderName, shapeBoardReadPost, swarmDir, timeMsOf, unsatisfiedDeps, withQueue, writeState } from "../store.ts"
+import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, TOOL_OPTIONS } from "./shared.ts"
+import { registerActiveWaiter, unregisterActiveWaiter } from "../wake.ts"
 
 function normalizeFromList(inputFrom: any): string[] {
   const rawList: any[] = Array.isArray(inputFrom) ? inputFrom : typeof inputFrom === "string" && inputFrom ? [inputFrom] : []

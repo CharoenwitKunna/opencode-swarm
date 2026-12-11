@@ -7,7 +7,7 @@
     ".": "./index.ts"
   },
   "scripts": {
-    "test": "node --experimental-strip-types --check index.ts && node --experimental-strip-types --check protocol.ts && node --experimental-strip-types --check store.ts && node --experimental-strip-types --check wake.ts && node --experimental-strip-types --check watchdog.ts && node --experimental-strip-types --check tools-shared.ts && node --experimental-strip-types --check tools-write.ts && node --experimental-strip-types --check tools-read.ts"
+    "test": "node --experimental-strip-types --check index.ts && node --experimental-strip-types --check src/protocol.ts && node --experimental-strip-types --check src/store.ts && node --experimental-strip-types --check src/wake.ts && node --experimental-strip-types --check src/watchdog.ts && node --experimental-strip-types --check src/tools/shared.ts && node --experimental-strip-types --check src/tools/write.ts && node --experimental-strip-types --check src/tools/read.ts"
   },
   "dependencies": {
     "@opencode/plugin": "2.2.3"

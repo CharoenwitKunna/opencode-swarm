@@ -11,12 +11,12 @@
  */
 
 import { Plugin } from "@opencode/plugin"
-import * as protocol from "./protocol.ts"
-import * as store from "./store.ts"
-import { msg } from "./tools-shared.ts"
-import { registerReadTools } from "./tools-read.ts"
-import { registerWriteTools } from "./tools-write.ts"
-import { startWatchdog } from "./watchdog.ts"
+import * as protocol from "./src/protocol.ts"
+import * as store from "./src/store.ts"
+import { msg } from "./src/tools/shared.ts"
+import { registerReadTools } from "./src/tools/read.ts"
+import { registerWriteTools } from "./src/tools/write.ts"
+import { startWatchdog } from "./src/watchdog.ts"
 
 export default Plugin.define({
   id: "opencode-swarm",
