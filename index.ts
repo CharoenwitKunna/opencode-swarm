@@ -12,60 +12,12 @@
  */
 
 import { Plugin } from "@opencode/plugin"
-import { coordinatorProtocol } from "./protocol.ts"
-import { config, projectHash, swarmDir, truncateTitle, titleFromPrompt, newId, readState, writeState, readBoard, writeBoard, mirrorPost, initSwarm, withQueue, cursorOf, boardMaxOf, timeMsOf, isLiveMember, senderName, resolveTarget, memberBySession, redactSessionID, writeExportSnapshot, splitModel } from "./store.ts"
-import { startWatchdog } from "./watchdog.ts"
-import { assertPermission, msg, textResult, TOOL_OPTIONS } from "./tools-shared.ts"
-import { registerWriteTools } from "./tools-write.ts"
+import * as protocol from "./protocol.ts"
+import * as store from "./store.ts"
+import { msg } from "./tools-shared.ts"
 import { registerReadTools } from "./tools-read.ts"
-
-
-
-// Per-swarm mutation queue: serializes storage mutations for one swarm while
-// letting different swarms proceed in parallel. Wake dispatch and other
-// session calls happen after the queue is released.
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-// Single cursor source, backed by state.cursors. A legacy member.cursor is
-// migrated into state.cursors on first read; member.cursor is never written.
-
-
-
-
-
-
-
-
-
-
-
-
-
-// ---------------------------------------------------------------------------
-// plugin
-// ---------------------------------------------------------------------------
+import { registerWriteTools } from "./tools-write.ts"
+import { startWatchdog } from "./watchdog.ts"
 
 export default Plugin.define({
   id: "opencode-swarm",
@@ -77,9 +29,9 @@ export default Plugin.define({
         async execute({ sessionID, prompt, delivery }: any) {
           try {
             const promptText = String(prompt?.text ?? "")
-            const derivedTitle = titleFromPrompt(promptText)
-            const id = await initSwarm(ctx, sessionID, { nameHint: derivedTitle, title: derivedTitle })
-            const text = `${coordinatorProtocol(id)}\n\n${promptText}`
+            const derivedTitle = store.titleFromPrompt(promptText)
+            const id = await store.initSwarm(ctx, sessionID, { nameHint: derivedTitle, title: derivedTitle })
+            const text = `${protocol.coordinatorProtocol(id)}\n\n${promptText}`
             await ctx.session.prompt({
               sessionID,
               text,
@@ -99,19 +51,6 @@ export default Plugin.define({
     await ctx.tool.transform((editor: any) => {
       registerWriteTools(ctx, editor)
       registerReadTools(ctx, editor)
-
-
-
-
-
-
-
-
-
-
-
-
-
     })
 
     return startWatchdog(ctx)
