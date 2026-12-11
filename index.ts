@@ -20,27 +20,18 @@ import { coordinatorProtocol, workerBrief } from "./protocol.ts"
 import { config, projectHash, swarmDir, truncateTitle, titleFromPrompt, newId, readState, writeState, readBoard, writeBoard, mirrorPost, initSwarm, withQueue, cursorOf, boardMaxOf, timeMsOf, isLiveMember, senderName, resolveTarget, memberBySession, redactSessionID, writeExportSnapshot, splitModel } from "./store.ts"
 import { parseMentions, wake, wakePostTargets } from "./wake.ts"
 import { startWatchdog } from "./watchdog.ts"
+import { assertPermission, msg, textResult, TOOL_OPTIONS } from "./tools-shared.ts"
 
 const execFileAsync = promisify(execFile)
 
-const TOOL_OPTIONS = { namespace: "swarm", codemode: true } as any
 
 // Per-swarm mutation queue: serializes storage mutations for one swarm while
 // letting different swarms proceed in parallel. Wake dispatch and other
 // session calls happen after the queue is released.
 
 
-// ---------------------------------------------------------------------------
-// small helpers
-// ---------------------------------------------------------------------------
 
-function msg(e: unknown): string {
-  return e instanceof Error ? e.message : String(e)
-}
 
-function textResult(value: string): { content: string } {
-  return { content: value }
-}
 
 
 
@@ -70,19 +61,6 @@ function textResult(value: string): { content: string } {
 
 
 
-async function assertPermission(ctx: any, c: any, action: string): Promise<void> {
-  await ctx.permission.assert({
-    sessionID: String(c?.sessionID ?? ""),
-    agent: c?.agent,
-    action,
-    resources: ["*"],
-    source: {
-      type: "tool",
-      messageID: String(c?.messageID ?? ""),
-      id: String(c?.id ?? ""),
-    },
-  } as any)
-}
 
 function rosterOf(state: any): string[] {
   return Object.keys(state?.members ?? {})
