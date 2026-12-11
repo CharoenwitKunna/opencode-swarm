@@ -1,0 +1,12 @@
+{
+  "name": "opencode-swarm",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "OpenCode V2 board-based subagent coordination with wake-on-mention, native /swarm command, and swarm_* tools.",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.2.3"
+  }
+}
