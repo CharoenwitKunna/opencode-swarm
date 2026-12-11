@@ -128,6 +128,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
         agent: { type: "string" },
         model: {},
         brief: { type: "string" },
+        nested: { type: "boolean" },
       },
       required: ["swarmId", "name"],
       additionalProperties: false,
@@ -227,12 +228,13 @@ export function registerWriteTools(ctx: any, editor: any): void {
         // Create outside the queue.
         let sessionID = ""
         try {
-          const created = (await ctx.session.create({
-            parentID: reserve.parentID,
+          const createArgs: Record<string, any> = {
             agent,
             title: `swarm/${name}`,
             metadata: { swarmId, name },
-          } as any)) as any
+          }
+          if (input.nested === true) createArgs.parentID = reserve.parentID
+          const created = (await ctx.session.create(createArgs as any)) as any
           sessionID = String(created?.id ?? created?.sessionID ?? "")
         } catch (e) {
           await markFailed(msg(e))
