@@ -6,16 +6,121 @@
 import { execFile } from "node:child_process"
 import { isAbsolute, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
-import { boardMaxOf, config, cursorOf, memberBySession, projectHash, readBoard, readState, redactSessionID, senderName, swarmDir, timeMsOf, withQueue, writeExportSnapshot, writeState } from "./store.ts"
+import { boardMaxOf, config, cursorOf, exportSnapshot, memberBySession, projectHash, readBoard, readState, redactSessionID, swarmDir, timeMsOf, withQueue, writeState } from "./store.ts"
 import { assertPermission, msg, textResult, TOOL_OPTIONS } from "./tools-shared.ts"
+import { senderName } from "./wake.ts"
 
 const execFileAsync = promisify(execFile)
+
+function normalizeFromList(inputFrom: any): string[] {
+  const rawList: any[] = Array.isArray(inputFrom) ? inputFrom : typeof inputFrom === "string" && inputFrom ? [inputFrom] : []
+  const out: string[] = []
+  for (const raw of rawList) {
+    const name = String(raw ?? "").trim().replace(/^@/, "")
+    if (name) out.push(name)
+  }
+  return out
+}
+
+function applyBoardFilters(
+  posts: any[],
+  opts: { fromList: string[]; mentionsMe: boolean; callerName: string; contains: string },
+): any[] {
+  let out = posts
+  if (opts.fromList.length) {
+    out = out.filter((p: any) => opts.fromList.includes(String(p?.from || "").replace(/^@/, "")))
+  }
+  if (opts.mentionsMe) {
+    out = out.filter(
+      (p: any) =>
+        Array.isArray(p?.mentions) &&
+        p.mentions.map((m: any) => String(m).replace(/^@/, "")).includes(opts.callerName),
+    )
+  }
+  if (opts.contains) {
+    out = out.filter((p: any) => String(p?.text || "").includes(opts.contains))
+  }
+  return out
+}
+
+function countCollection(value: any): number {
+  if (Array.isArray(value)) return value.length
+  if (typeof value === "number" && Number.isFinite(value)) return Math.max(0, Math.floor(value))
+  if (value && typeof value === "object") return Object.keys(value).length
+  return 0
+}
+
+function lastWakeSeqOf(state: any, memberName: string, memberObj: any): number {
+  const lastWakes = state?.lastWakes
+  if (!lastWakes || typeof lastWakes !== "object") return 0
+  for (const candidate of [memberName, String(memberObj?.sessionID || "")]) {
+    if (!candidate) continue
+    const value = lastWakes[candidate]
+    if (value === undefined || value === null) continue
+    if (typeof value === "object") {
+      return Number(value.seq ?? value.lastWakeSeq ?? value.wakeSeq ?? 0) || 0
+    }
+    return Number(value) || 0
+  }
+  return 0
+}
+
+async function wakeRegistryFn(names: string[]): Promise<((...args: any[]) => any) | undefined> {
+  try {
+    const wakeMod: any = await import("./wake.ts")
+    for (const name of names) {
+      if (typeof wakeMod[name] === "function") return wakeMod[name]
+    }
+  } catch {}
+  return undefined
+}
+
+async function registerActiveWaiterBestEffort(
+  sessionID: string,
+  swarmId: string,
+  startSeq: number,
+  startedAt: number,
+  fromList: string[],
+): Promise<boolean> {
+  const fn = await wakeRegistryFn(["registerActiveWaiter", "registerWaiter", "addActiveWaiter"])
+  if (!fn) return false
+  const filter = fromList.length ? { from: [...fromList] } : undefined
+  try {
+    await fn(sessionID, swarmId, startSeq, filter)
+    return true
+  } catch {}
+  try {
+    await fn({ sessionID, swarmId, startSeq, startedAt, seq: startSeq, after: startSeq, filter, from: [...fromList] })
+    return true
+  } catch {}
+  try {
+    await fn(swarmId, sessionID)
+    return true
+  } catch {}
+  return false
+}
+
+async function unregisterActiveWaiterBestEffort(sessionID: string, swarmId: string): Promise<void> {
+  const fn = await wakeRegistryFn(["unregisterActiveWaiter", "unregisterWaiter", "removeActiveWaiter"])
+  if (!fn) return
+  try {
+    const removed = await fn(sessionID, swarmId)
+    if (removed !== false) return
+  } catch {}
+  try {
+    const removed = await fn({ sessionID, swarmId })
+    if (removed !== false) return
+  } catch {}
+  try {
+    await fn(swarmId, sessionID)
+  } catch {}
+}
 
 export function registerReadTools(ctx: any, editor: any): void {
   editor.add({
     name: "board_read",
     description:
-      "Read swarm board posts after a sequence number and advance the caller's cursor. peek:true reads without persisting. countOnly:true returns {count, latest, unread, cursor} with no posts and never advances or persists the cursor.",
+      "Read swarm board posts after a sequence number and advance the caller's cursor. peek:true reads without persisting. countOnly:true returns {count, latest, unread, cursor} with no posts and never advances or persists the cursor. Optional from (array of sender names), mentionsMe and contains filters apply before limit; countOnly count is the filtered count, latest is overall, unread is unfiltered.",
     input: {
       type: "object",
       properties: {
@@ -24,6 +129,9 @@ export function registerReadTools(ctx: any, editor: any): void {
         limit: { type: "number" },
         peek: { type: "boolean" },
         countOnly: { type: "boolean" },
+        from: { type: "array", items: { type: "string" } },
+        mentionsMe: { type: "boolean" },
+        contains: { type: "string" },
       },
       required: ["swarmId"],
       additionalProperties: false,
@@ -38,9 +146,12 @@ export function registerReadTools(ctx: any, editor: any): void {
         const countOnly = input.countOnly === true
         const rawLimit = Number.isFinite(input.limit) ? Number(input.limit) : 200
         const limit = Math.min(1000, Math.max(1, Math.floor(rawLimit)))
+        const fromList = normalizeFromList(input.from)
+        const mentionsMeFilter = input.mentionsMe === true
+        const containsFilter = typeof input.contains === "string" ? input.contains : ""
         const outcome: any = await withQueue(swarmId, async () => {
           const state = await readState(ctx, swarmId)
-          const board = await readBoard(ctx, swarmId)
+          const board = await readBoard(ctx, swarmId, state)
           const latest = boardMaxOf(board)
           const callerName = senderName(state, sender)
           if (!callerName) {
@@ -51,12 +162,23 @@ export function registerReadTools(ctx: any, editor: any): void {
           const member = memberBySession(state, sender)
           const stored = cursorOf(state, sender, latest)
           if (countOnly) {
+            const filteredAll = applyBoardFilters(board, {
+              fromList,
+              mentionsMe: mentionsMeFilter,
+              callerName,
+              contains: containsFilter,
+            })
             const unreadCount = board.filter((p: any) => Number(p.seq) > stored).length
-            return { count: board.length, latest, unread: unreadCount, cursor: stored }
+            return { count: filteredAll.length, latest, unread: unreadCount, cursor: stored }
           }
           const afterRaw = Number.isFinite(input.after) ? Number(input.after) : stored
           const after = Math.min(Math.max(0, afterRaw), latest)
-          const matching = board.filter((p: any) => Number(p.seq) > after)
+          const matching = applyBoardFilters(board.filter((p: any) => Number(p.seq) > after), {
+            fromList,
+            mentionsMe: mentionsMeFilter,
+            callerName,
+            contains: containsFilter,
+          })
           const posts = matching.slice(0, limit)
           const hasMore = matching.length > posts.length
           const lastReturned = posts.length ? Math.max(...posts.map((p: any) => Number(p.seq))) : null
@@ -86,17 +208,16 @@ export function registerReadTools(ctx: any, editor: any): void {
   })
 
   editor.add({
-    name: "wait",
+    name: "wait_until_mention",
     description:
-      "Wait until board posts mentioning the caller appear, then return them. Does not advance the caller's cursor.",
+      "Wait until board posts mentioning the caller (or mentioning all) appear after the effective start sequence, then return the first match batch. Does not advance the caller's cursor, but records lastWakes for returned seqs. Polls every 250ms until timeoutMs (default 300000, clamped to 0..600000).",
     input: {
       type: "object",
       properties: {
         swarmId: { type: "string" },
-        after: { type: "number" },
         timeoutMs: { type: "number" },
-        mentionsMe: { type: "boolean" },
-        from: { type: "string" },
+        from: { type: "array", items: { type: "string" } },
+        after: { type: "number" },
         limit: { type: "number" },
       },
       required: ["swarmId"],
@@ -104,75 +225,116 @@ export function registerReadTools(ctx: any, editor: any): void {
     },
     options: TOOL_OPTIONS,
     async execute(input: any, context: any) {
-      await assertPermission(ctx, context, "swarm_wait")
+      await assertPermission(ctx, context, "swarm_wait_until_mention")
+      const swarmId = String(input.swarmId || "")
+      const caller = String(context?.sessionID || "")
+      const timeoutMs = Number.isFinite(input.timeoutMs)
+        ? Math.min(600000, Math.max(0, Math.floor(Number(input.timeoutMs))))
+        : 300000
+      const fromList = normalizeFromList(input.from)
+      const limit = Number.isFinite(input.limit)
+        ? Math.min(1000, Math.max(1, Math.floor(Number(input.limit))))
+        : 50
+      const afterGiven = Number.isFinite(input.after)
+      const afterVal = afterGiven ? Math.floor(Number(input.after)) : 0
+      const started = Date.now()
+      let registered = false
+      let latestSeq = 0
       try {
-        const swarmId = String(input.swarmId || "")
-        const caller = String(context?.sessionID || "")
-        const timeoutMs = Number.isFinite(input.timeoutMs)
-          ? Math.min(600000, Math.max(0, Math.floor(Number(input.timeoutMs))))
-          : 60000
-        const mentionsMe = input.mentionsMe !== false
-        const fromFilter =
-          typeof input.from === "string" ? input.from.trim().replace(/^@/, "") : ""
-        const limit = Number.isFinite(input.limit)
-          ? Math.min(1000, Math.max(1, Math.floor(Number(input.limit))))
-          : 50
-        const started = Date.now()
-        let first = true
+        let state: any
+        let board: any[] = []
+        try {
+          state = await readState(ctx, swarmId)
+          board = await readBoard(ctx, swarmId, state)
+        } catch (e) {
+          return textResult(`swarm.wait_until_mention error: ${msg(e)}`)
+        }
+        let callerName = senderName(state, caller)
+        if (!callerName) {
+          return textResult(
+            `swarm.wait_until_mention error: ${caller} is not the coordinator or a live member of ${swarmId}.`,
+          )
+        }
+        latestSeq = boardMaxOf(board)
+        const startSeq = afterGiven
+          ? Math.max(0, afterVal)
+          : Math.max(cursorOf(state, caller, latestSeq), lastWakeSeqOf(state, callerName, { sessionID: caller }))
+        registered = await registerActiveWaiterBestEffort(caller, swarmId, startSeq, started, fromList)
         while (true) {
-          let state: any
-          let board: any[] = []
-          try {
-            state = await readState(ctx, swarmId)
-            board = await readBoard(ctx, swarmId)
-          } catch (e) {
-            if (first) return textResult(`swarm.wait error: ${msg(e)}`)
+          const matches = board.filter((p: any) => {
+            if (Number(p.seq) <= startSeq) return false
+            const mentions = Array.isArray(p.mentions)
+              ? p.mentions.map((m: any) => String(m).replace(/^@/, ""))
+              : []
+            if (!mentions.includes(callerName) && !mentions.includes("all")) return false
+            if (fromList.length && !fromList.includes(String(p.from || "").replace(/^@/, ""))) return false
+            return true
+          })
+          if (matches.length) {
+            const posts = matches.slice(0, limit).map((p: any) => {
+              const rawText = String(p.text || "")
+              const truncated = rawText.length > 4000
+              return {
+                seq: Number(p.seq),
+                from: String(p.from || ""),
+                mentions: Array.isArray(p.mentions) ? p.mentions.map((m: any) => String(m)) : [],
+                text: truncated ? rawText.slice(0, 4000) : rawText,
+                truncated,
+              }
+            })
+            try {
+              await withQueue(swarmId, async () => {
+                const fresh = await readState(ctx, swarmId)
+                if (!fresh.lastWakes || typeof fresh.lastWakes !== "object" || Array.isArray(fresh.lastWakes)) {
+                  fresh.lastWakes = {}
+                }
+                for (const post of posts) {
+                  fresh.lastWakes[caller] = {
+                    seq: post.seq,
+                    wakeId: `${swarmId}/${post.seq}/${callerName}`,
+                    at: Date.now(),
+                  }
+                }
+                await writeState(ctx, swarmId, fresh)
+              })
+            } catch {}
             return textResult(
-              JSON.stringify({ posts: [], latest: 0, timedOut: false, aborted: true }, null, 2),
+              JSON.stringify({ posts, latestSeq, timedOut: false, aborted: false }, null, 2),
             )
           }
-          first = false
-          const latest = boardMaxOf(board)
-          const callerName = senderName(state, caller)
-          if (!callerName) {
+          const signal: any = context?.signal
+          if (signal?.aborted || state?.status !== "open") {
             return textResult(
-              `swarm.wait error: ${caller} is not the coordinator or a live member of ${swarmId}.`,
-            )
-          }
-          const afterVal = Number.isFinite(input.after)
-            ? Number(input.after)
-            : cursorOf(state, caller, latest)
-          let filtered = board.filter((p: any) => Number(p.seq) > afterVal)
-          if (mentionsMe) {
-            filtered = filtered.filter(
-              (p: any) =>
-                Array.isArray(p.mentions) &&
-                p.mentions.map((m: any) => String(m).replace(/^@/, "")).includes(callerName),
-            )
-          }
-          if (fromFilter) {
-            filtered = filtered.filter((p: any) => String(p.from || "") === fromFilter)
-          }
-          filtered = filtered.slice(0, limit)
-          if (filtered.length) {
-            return textResult(
-              JSON.stringify({ posts: filtered, latest, timedOut: false, aborted: false }, null, 2),
-            )
-          }
-          if (state?.status !== "open") {
-            return textResult(
-              JSON.stringify({ posts: [], latest, timedOut: false, aborted: true }, null, 2),
+              JSON.stringify({ posts: [], latestSeq, timedOut: false, aborted: true }, null, 2),
             )
           }
           if (Date.now() - started >= timeoutMs) {
             return textResult(
-              JSON.stringify({ posts: [], latest, timedOut: true, aborted: false }, null, 2),
+              JSON.stringify({ posts: [], latestSeq, timedOut: true, aborted: false }, null, 2),
             )
           }
           await new Promise((resolvePromise) => setTimeout(resolvePromise, 250))
+          try {
+            state = await readState(ctx, swarmId)
+            board = await readBoard(ctx, swarmId, state)
+          } catch {
+            return textResult(
+              JSON.stringify({ posts: [], latestSeq, timedOut: false, aborted: true }, null, 2),
+            )
+          }
+          latestSeq = boardMaxOf(board)
+          const nextCallerName = senderName(state, caller)
+          if (!nextCallerName) {
+            return textResult(
+              `swarm.wait_until_mention error: ${caller} is not the coordinator or a live member of ${swarmId}.`,
+            )
+          }
+          callerName = nextCallerName
         }
       } catch (e) {
-        return textResult(`swarm.wait error: ${msg(e)}`)
+        return textResult(`swarm.wait_until_mention error: ${msg(e)}`)
+      } finally {
+        if (registered) await unregisterActiveWaiterBestEffort(caller, swarmId)
       }
     },
   })
@@ -197,8 +359,7 @@ export function registerReadTools(ctx: any, editor: any): void {
             `swarm.status error: ${caller} is not the coordinator or a live member of ${String(input.swarmId || "")}.`,
           )
         }
-        const board = await readBoard(ctx, input.swarmId)
-        const boardMax = boardMaxOf(board)
+        const boardMax = Number(state.lastSeq || 0) || 0
         const lastSeq = Number(state.lastSeq || 0)
         const stallMs = config(ctx).stallMs
         const now = Date.now()
@@ -237,6 +398,7 @@ export function registerReadTools(ctx: any, editor: any): void {
             unread: Math.max(0, boardMax - effectiveCursor),
             lastSeenAt: lastSeenMs ? new Date(lastSeenMs).toISOString() : null,
             lastPostSeq: Number(memberObj.lastPostSeq || 0),
+            lastWakeSeq: lastWakeSeqOf(state, memberName, memberObj),
             modelApplied: !!memberObj.modelApplied,
             modelError: String(memberObj.modelError || ""),
           }
@@ -255,6 +417,8 @@ export function registerReadTools(ctx: any, editor: any): void {
               boardMax,
               seqMismatch: boardMax !== lastSeq,
               coordinatorCursor: cursorOf(state, String(state.coordinatorSessionID || ""), boardMax),
+              pendingWakes: countCollection(state.pendingWakes),
+              wakeFailures: countCollection(state.wakeFailures),
               stateDir: swarmDir(ctx, input.swarmId),
             },
             null,
@@ -426,10 +590,14 @@ export function registerReadTools(ctx: any, editor: any): void {
       await assertPermission(ctx, context, "swarm_export")
       try {
         const caller = String(context?.sessionID || "")
-        const snap = await writeExportSnapshot(ctx, String(input.swarmId || ""), {
-          coordinatorSessionID: caller,
-        })
-        if (!snap.ok) return textResult(snap.error)
+        const swarmId = String(input.swarmId || "")
+        const state = await readState(ctx, swarmId)
+        if (String(state.coordinatorSessionID || "") !== caller) {
+          return textResult(
+            `swarm.export error: coordinator only; caller is not the coordinator of ${swarmId}.`,
+          )
+        }
+        const snap = await exportSnapshot(ctx, swarmId)
         return textResult(`Postmortem written to ${snap.path}`)
       } catch (e) {
         return textResult(`swarm.export error: ${msg(e)}`)

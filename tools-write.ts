@@ -6,12 +6,82 @@
 import { promises as fs } from "node:fs"
 import { join } from "node:path"
 import { workerBrief } from "./protocol.ts"
-import { boardMaxOf, config, cursorOf, initSwarm, isLiveMember, memberBySession, mirrorPost, newId, readBoard, readState, splitModel, swarmDir, truncateTitle, withQueue, writeBoard, writeExportSnapshot, writeState } from "./store.ts"
-import { parseMentions, resolveTarget, senderName, wakeMember, wakePostTargets } from "./wake.ts"
+import { boardMaxOf, config, copySwarmPosts, cursorOf, initSwarm, isLiveMember, memberBySession, migrateLegacyBoard, mirrorPost, newId, putPost, readBoard, readState, splitModel, swarmDir, truncateTitle, withQueue, writeExportSnapshot, writeState } from "./store.ts"
+import { dispatchWake, formatWakeText, parseMentions, resolveTarget, senderName } from "./wake.ts"
 import { assertPermission, msg, textResult, TOOL_OPTIONS } from "./tools-shared.ts"
 
 function rosterOf(state: any): string[] {
   return Object.keys(state?.members ?? {})
+}
+
+const DEFAULT_GRACE_MS = 120000
+const MAX_GRACE_MS = 3600000
+
+function clampGraceMs(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_GRACE_MS
+  return Math.min(MAX_GRACE_MS, Math.max(0, Math.floor(value)))
+}
+
+// Landed store.ts has no legacy-detect helper, so detection is a direct
+// storage check on the legacy board key before calling migrateLegacyBoard.
+async function migrateLegacyIfPresent(ctx: any, swarmId: string, state?: any): Promise<void> {
+  let legacyPresent = false
+  try {
+    const legacy = await ctx.storage.get(`swarm/${swarmId}/board`)
+    legacyPresent = Array.isArray(legacy) && legacy.length > 0
+  } catch {}
+  if (legacyPresent) await migrateLegacyBoard(ctx, swarmId, state)
+}
+
+type WakeTarget = { name: string; sessionID: string; generation: number }
+type DispatchResult = { status: "woken" | "failed" | "skipped" | "coalesced"; skipped: number; coalesced: number }
+
+// wake.ts dispatchWake returns { delivered, coalesced?, status?, reason? }:
+// status "woken" or "coalesced" on delivery paths, "failed" on send errors
+// (also enqueued to the outbox), and reason "stale" when the target check
+// rejects the wake. Stale rejection is counted here as skipped.
+function parseDispatchResult(raw: any): DispatchResult {
+  const status = String(raw?.status ?? raw?.outcome ?? "").toLowerCase()
+  const reason = String(raw?.reason ?? "").toLowerCase()
+  if (status.includes("coalesc") || status.includes("suppres") || raw?.coalesced === true || raw?.suppressed === true) {
+    return { status: "coalesced", skipped: 0, coalesced: 1 }
+  }
+  if (status.includes("stale") || reason.includes("stale") || status.includes("skip")) {
+    return { status: "skipped", skipped: 1, coalesced: 0 }
+  }
+  if (raw?.delivered === false || status.includes("fail") || status.includes("error")) {
+    return { status: "failed", skipped: 0, coalesced: 0 }
+  }
+  return { status: "woken", skipped: 0, coalesced: 0 }
+}
+
+async function dispatchWakeSafe(
+  ctx: any,
+  swarmId: string,
+  target: WakeTarget,
+  opts: { kind: string; text: string; seq?: number; urgent?: boolean },
+): Promise<DispatchResult> {
+  try {
+    const raw = await dispatchWake(ctx, swarmId, target, {
+      swarmId,
+      targetName: target.name,
+      name: target.name,
+      sessionID: target.sessionID,
+      generation: target.generation ?? 0,
+      kind: opts.kind,
+      text: opts.text,
+      seq: opts.seq,
+      urgent: !!opts.urgent,
+      target,
+    })
+    return parseDispatchResult(raw)
+  } catch {
+    return { status: "failed", skipped: 0, coalesced: 0 }
+  }
+}
+
+function postWakeText(swarmId: string, post: any, target: WakeTarget): string {
+  return formatWakeText(post, target.name, swarmId, target.generation ?? 0)
 }
 
 export function registerWriteTools(ctx: any, editor: any): void {
@@ -65,6 +135,12 @@ export function registerWriteTools(ctx: any, editor: any): void {
               error: `swarm.rename error: coordinator only; caller is not the coordinator of ${oldId}.`,
             }
           }
+          if (state.status === "closing") {
+            return {
+              ok: false as const,
+              error: `swarm.rename error: swarm ${oldId} is closing; rename is not allowed while closing.`,
+            }
+          }
           const memberNames = Object.keys(state.members ?? {})
           if (memberNames.length > 0) {
             return {
@@ -80,7 +156,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
               )}); rename is only allowed before any posts.`,
             }
           }
-          const board = await readBoard(ctx, oldId)
+          const board = await readBoard(ctx, oldId, state)
           const boardMax = boardMaxOf(board)
           if (boardMax !== 0 || board.length !== 0) {
             return {
@@ -91,7 +167,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
           const newIdValue = newId(nameRaw)
           const newState = { ...state, id: newIdValue, title }
           await writeState(ctx, newIdValue, newState)
-          await writeBoard(ctx, newIdValue, board)
+          await copySwarmPosts(ctx, oldId, newIdValue)
           const removeKey = async (key: string) => {
             if (typeof ctx?.storage?.remove === "function") await ctx.storage.remove(key)
             else if (typeof ctx?.storage?.delete === "function") await ctx.storage.delete(key)
@@ -168,7 +244,10 @@ export function registerWriteTools(ctx: any, editor: any): void {
           if (state.status !== "open") {
             return {
               ok: false as const,
-              error: `swarm.spawn error: Swarm ${swarmId} is ${state.status}; cannot spawn.`,
+              error:
+                state.status === "closing"
+                  ? `swarm.spawn error: Swarm ${swarmId} is closing; cannot spawn while closing.`
+                  : `swarm.spawn error: Swarm ${swarmId} is ${state.status}; cannot spawn.`,
             }
           }
           const existing = state.members?.[name]
@@ -318,6 +397,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
           if (!pendingOk || state.status !== "open" || activeCount > maxMembers) {
             let reason: string
             if (!pendingOk) reason = `member ${name} is no longer pending in ${swarmId}`
+            else if (state.status === "closing") reason = `Swarm ${swarmId} is closing; cannot spawn ${name} while closing.`
             else if (state.status !== "open") reason = `Swarm ${swarmId} is ${state.status}; cannot spawn ${name}.`
             else
               reason = `swarm.spawn error: maxMembers limit (${maxMembers}) reached for ${swarmId}; cannot spawn ${name}.`
@@ -367,15 +447,18 @@ export function registerWriteTools(ctx: any, editor: any): void {
         // failure does not unregister the member.
         let briefDelivered = true
         let briefError = ""
-        try {
-          await wakeMember(
-            ctx,
-            sessionID,
-            `${workerBrief(swarmId, name, brief, finalize.roster)} wakeId:${swarmId}/brief/${name}/${finalize.generation}`,
-          )
-        } catch (e) {
+        const briefDispatch = await dispatchWakeSafe(
+          ctx,
+          swarmId,
+          { name, sessionID, generation: finalize.generation },
+          {
+            kind: "brief",
+            text: `${workerBrief(swarmId, name, brief, finalize.roster)} wakeId:${swarmId}/brief/${name}/${finalize.generation}`,
+          },
+        )
+        if (briefDispatch.status === "failed") {
           briefDelivered = false
-          briefError = msg(e)
+          briefError = "brief wake dispatch failed"
         }
         const detail: Record<string, any> = {
           name,
@@ -398,12 +481,13 @@ export function registerWriteTools(ctx: any, editor: any): void {
 
   editor.add({
     name: "rebrief",
-    description: "Re-wake a swarm member with its stored brief and the current roster.",
+    description: "Re-wake a swarm member with its stored brief and the current roster. Optional urgent:true steers the wake instead of queueing it.",
     input: {
       type: "object",
       properties: {
         swarmId: { type: "string" },
         name: { type: "string" },
+        urgent: { type: "boolean" },
       },
       required: ["swarmId", "name"],
       additionalProperties: false,
@@ -418,6 +502,9 @@ export function registerWriteTools(ctx: any, editor: any): void {
         const state = await readState(ctx, swarmId)
         const member = state.members?.[name]
         if (!member) return textResult(`swarm.rebrief error: member ${name} not found in ${swarmId}.`)
+        if (state.status === "closing") {
+          return textResult(`swarm.rebrief error: swarm ${swarmId} is closing; rebrief is not allowed while closing.`)
+        }
         const sessionID = String(member.sessionID || "")
         const unavailable =
           !sessionID ||
@@ -431,17 +518,22 @@ export function registerWriteTools(ctx: any, editor: any): void {
         }
         let briefDelivered = true
         let briefError = ""
-        try {
-          await wakeMember(
-            ctx,
-            sessionID,
-            `${workerBrief(swarmId, name, String(member.brief || "").slice(0, 20000), rosterOf(state))} wakeId:${swarmId}/brief/${name}/${Number(member.generation || 0) || 0}`,
-          )
-        } catch (e) {
+        const urgent = input.urgent === true
+        const briefDispatch = await dispatchWakeSafe(
+          ctx,
+          swarmId,
+          { name, sessionID, generation: Number(member.generation || 0) || 0 },
+          {
+            kind: "brief",
+            urgent,
+            text: `${workerBrief(swarmId, name, String(member.brief || "").slice(0, 20000), rosterOf(state))} wakeId:${swarmId}/brief/${name}/${Number(member.generation || 0) || 0}`,
+          },
+        )
+        if (briefDispatch.status === "failed") {
           briefDelivered = false
-          briefError = msg(e)
+          briefError = "brief wake dispatch failed"
         }
-        const detail: Record<string, any> = { swarmId, name, sessionID, briefDelivered }
+        const detail: Record<string, any> = { swarmId, name, sessionID, briefDelivered, urgent }
         if (briefError) detail.briefError = briefError
         return textResult(JSON.stringify(detail, null, 2))
       } catch (e) {
@@ -452,7 +544,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
 
   editor.add({
     name: "post",
-    description: "Post to the swarm board. By default wakes mentioned live members; pass wake:false for quiet status posts. Optional postId dedupes retries.",
+    description: "Post to the swarm board. By default wakes mentioned targets; pass wake:false for quiet status posts, urgent:true to steer the wakes. Optional postId dedupes retries. Posts are accepted while the swarm is closing (wakes then go only to the coordinator) and rejected once done.",
     input: {
       type: "object",
       properties: {
@@ -460,6 +552,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
         text: { type: "string" },
         mentions: { type: "array", items: { type: "string" } },
         wake: { type: "boolean" },
+        urgent: { type: "boolean" },
         postId: { type: "string" },
       },
       required: ["swarmId", "text"],
@@ -477,10 +570,12 @@ export function registerWriteTools(ctx: any, editor: any): void {
           text,
         )
         const shouldWake = input.wake !== false && !quiet
+        const urgent = input.urgent === true
         // Commit inside the queue; mirror and wake dispatch happen after.
         const committed = await withQueue(swarmId, async () => {
           const state = await readState(ctx, swarmId)
-          if (state.status !== "open") {
+          const closing = state.status === "closing"
+          if (state.status !== "open" && !closing) {
             return {
               ok: false as const,
               error: `swarm.post error: swarm ${swarmId} is ${state.status}; cannot post to a non-open swarm.`,
@@ -500,7 +595,8 @@ export function registerWriteTools(ctx: any, editor: any): void {
             }
           }
           const mentions = parseMentions(text, input.mentions)
-          const board = await readBoard(ctx, swarmId)
+          await migrateLegacyIfPresent(ctx, swarmId, state)
+          const board = await readBoard(ctx, swarmId, state)
           const resolveMentions = (list: string[]) => {
             const targets: Array<{ name: string; sessionID: string; generation: number }> = []
             const seenSessions = new Set<string>()
@@ -538,6 +634,29 @@ export function registerWriteTools(ctx: any, editor: any): void {
             return { targets, unresolved }
           }
           if (postId) {
+            if (!state.postIds || typeof state.postIds !== "object") state.postIds = {}
+            const hit = state.postIds[postId]
+            const hitSeq = typeof hit === "number" ? hit : Number((hit as any)?.seq)
+            if (Number.isFinite(hitSeq) && hitSeq > 0) {
+              const existingPost =
+                board.find((p: any) => Number(p?.seq) === hitSeq) ??
+                ({ seq: hitSeq, ts: 0, from, text, mentions, postId } as Record<string, any>)
+              const existingMentions = Array.isArray(existingPost.mentions)
+                ? existingPost.mentions.map((m: any) => String(m))
+                : mentions
+              const resolvedExisting = resolveMentions(existingMentions)
+              return {
+                ok: true as const,
+                deduped: true,
+                seq: hitSeq,
+                from,
+                post: existingPost,
+                mentions: existingMentions,
+                targets: [] as Array<{ name: string; sessionID: string; generation: number }>,
+                unresolved: resolvedExisting.unresolved,
+                closing,
+              }
+            }
             const existing = board.find((p: any) => p?.postId === postId)
             if (existing) {
               const existingMentions = Array.isArray(existing.mentions)
@@ -553,6 +672,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
                 mentions: existingMentions,
                 targets: [] as Array<{ name: string; sessionID: string; generation: number }>,
                 unresolved: resolved.unresolved,
+                closing,
               }
             }
           }
@@ -560,19 +680,26 @@ export function registerWriteTools(ctx: any, editor: any): void {
           const ts = Date.now()
           const post: Record<string, any> = { seq, ts, from, text, mentions }
           if (postId) post.postId = postId
-          board.push(post)
-          await writeBoard(ctx, swarmId, board)
+          await putPost(ctx, swarmId, post)
           state.lastSeq = seq
           state.lastPostAt = ts
-          cursorOf(state, sender, boardMaxOf(board))
+          cursorOf(state, sender, seq)
           const senderMember = memberBySession(state, sender)?.member
           if (senderMember) {
             senderMember.lastSeenAt = ts
             senderMember.lastPostSeq = seq
             delete senderMember.cursor
           }
+          if (postId) {
+            if (!state.postIds || typeof state.postIds !== "object") state.postIds = {}
+            state.postIds[postId] = seq
+          }
           await writeState(ctx, swarmId, state)
           const resolved = resolveMentions(mentions)
+          const coordinatorSessionID = String(state.coordinatorSessionID || "")
+          const targets = closing
+            ? resolved.targets.filter((t) => !!coordinatorSessionID && t.sessionID === coordinatorSessionID)
+            : resolved.targets
           return {
             ok: true as const,
             deduped: false,
@@ -580,8 +707,9 @@ export function registerWriteTools(ctx: any, editor: any): void {
             from,
             post,
             mentions,
-            targets: resolved.targets,
+            targets,
             unresolved: resolved.unresolved,
+            closing,
           }
         })
         if (!committed.ok) return textResult(committed.error)
@@ -597,11 +725,24 @@ export function registerWriteTools(ctx: any, editor: any): void {
         }
         const woken: string[] = []
         const failed: string[] = []
+        let skipped = 0
+        let coalesced = 0
         const effectiveWake = shouldWake && !committed.deduped
         if (effectiveWake) {
-          const dispatched = await wakePostTargets(ctx, swarmId, committed.targets, seq, committed.from)
-          woken.push(...dispatched.woken)
-          failed.push(...dispatched.failed)
+          for (const target of committed.targets) {
+            const outcome = await dispatchWakeSafe(ctx, swarmId, target, {
+              kind: "post",
+              text: postWakeText(swarmId, committed.post, target),
+              seq,
+              urgent,
+            })
+            if (outcome.skipped > 0) skipped += outcome.skipped
+            else if (outcome.status === "skipped") skipped += 1
+            if (outcome.coalesced > 0) coalesced += outcome.coalesced
+            else if (outcome.status === "coalesced") coalesced += 1
+            if (outcome.status === "failed") failed.push(target.name)
+            else if (outcome.status !== "skipped" && outcome.status !== "coalesced") woken.push(target.name)
+          }
         }
         const result: Record<string, any> = {
           seq,
@@ -611,6 +752,9 @@ export function registerWriteTools(ctx: any, editor: any): void {
           wake: effectiveWake,
           unresolved: committed.unresolved,
           mirrorError,
+          skipped,
+          coalesced,
+          urgent,
         }
         if (committed.deduped) result.deduped = true
         if (postId) result.postId = postId
@@ -674,10 +818,10 @@ export function registerWriteTools(ctx: any, editor: any): void {
 
   editor.add({
     name: "close",
-    description: "Mark a swarm done so the watchdog stops nudging it. Does not remove sessions or files.",
+    description: "Begin closing a swarm: members get a grace period to post final reports (default graceMs 120000), then the watchdog finalizes it done. Pass graceMs 0 to finish immediately. Does not remove sessions or files.",
     input: {
       type: "object",
-      properties: { swarmId: { type: "string" } },
+      properties: { swarmId: { type: "string" }, graceMs: { type: "number" } },
       required: ["swarmId"],
       additionalProperties: false,
     },
@@ -687,6 +831,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
       try {
         const swarmId = String(input.swarmId || "")
         const caller = String(context?.sessionID || "")
+        const graceMs = clampGraceMs(input.graceMs)
         const outcome: any = await withQueue(swarmId, async () => {
           const state = await readState(ctx, swarmId)
           if (caller !== String(state.coordinatorSessionID || "")) {
@@ -695,7 +840,23 @@ export function registerWriteTools(ctx: any, editor: any): void {
               error: `swarm.close error: coordinator only; caller is not the coordinator of ${swarmId}.`,
             }
           }
-          const board = await readBoard(ctx, swarmId)
+          if (state.status === "closing") {
+            const until = Number(state.graceUntil || 0)
+            return {
+              ok: false as const,
+              error: `swarm.close error: swarm ${swarmId} is already closing${
+                until > 0 ? ` until ${new Date(until).toISOString()}` : ""
+              }.`,
+            }
+          }
+          if (state.status === "done") {
+            return {
+              ok: false as const,
+              error: `swarm.close error: swarm ${swarmId} is already done; use swarm_reopen to reopen it.`,
+            }
+          }
+          await migrateLegacyIfPresent(ctx, swarmId, state)
+          const board = await readBoard(ctx, swarmId, state)
           const boardMax = boardMaxOf(board)
           const unreadMembers: string[] = []
           for (const [memberName, memberValue] of Object.entries(state.members ?? {})) {
@@ -705,16 +866,86 @@ export function registerWriteTools(ctx: any, editor: any): void {
             const unread = Math.max(0, boardMax - cursorOf(state, sid, boardMax))
             if (unread > 0) unreadMembers.push(`${memberName} (${unread} unread)`)
           }
-          state.status = "done"
-          state.lastNudgeAt = Date.now()
-          for (const member of Object.values(state.members ?? {}) as any[]) {
-            if (member && !member.killed && member.status !== "killed") member.status = "done"
+          const now = Date.now()
+          if (graceMs === 0) {
+            state.closedAt = now
+            state.status = "done"
+            delete state.graceUntil
+            state.lastNudgeAt = now
+            for (const member of Object.values(state.members ?? {}) as any[]) {
+              if (member && !member.killed && member.status !== "killed") member.status = "done"
+            }
+            await writeState(ctx, swarmId, state)
+            return { ok: true as const, status: "done" as const, graceMs, unreadMembers, targets: [] as WakeTarget[] }
+          }
+          // Pre-flip phase: capture live member targets and the unread
+          // warning, but do not flip status yet. wake.ts dispatchWake
+          // rejects member wakes while closing, so closing notices are
+          // dispatched after this queue and only then is the flip queued.
+          const targets: WakeTarget[] = []
+          for (const [memberName, memberValue] of Object.entries(state.members ?? {})) {
+            const member = (memberValue ?? {}) as any
+            if (!isLiveMember(member)) continue
+            targets.push({
+              name: memberName,
+              sessionID: String(member.sessionID || ""),
+              generation: Number(member.generation || 0) || 0,
+            })
           }
           await writeState(ctx, swarmId, state)
-          return { ok: true as const, unreadMembers }
+          return { ok: true as const, status: "preflip" as const, graceMs, unreadMembers, targets }
         })
         if (!outcome?.ok)
           return textResult(outcome?.error ?? `swarm.close error: could not close ${swarmId}.`)
+        if (outcome.status === "preflip") {
+          const graceSecs = Math.ceil(Number(outcome.graceMs || 0) / 1000)
+          const closingText = `Swarm is closing. Post any final report now; grace ends in ${graceSecs}s.`
+          for (const target of outcome.targets as WakeTarget[]) {
+            await dispatchWakeSafe(ctx, swarmId, target, { kind: "closing", text: closingText })
+          }
+          const flipped: any = await withQueue(swarmId, async () => {
+            const state = await readState(ctx, swarmId)
+            if (caller !== String(state.coordinatorSessionID || "")) {
+              return {
+                ok: false as const,
+                error: `swarm.close error: coordinator only; caller is not the coordinator of ${swarmId}.`,
+              }
+            }
+            if (state.status === "closing") {
+              const until = Number(state.graceUntil || 0)
+              return {
+                ok: false as const,
+                error: `swarm.close error: swarm ${swarmId} is already closing${
+                  until > 0 ? ` until ${new Date(until).toISOString()}` : ""
+                }.`,
+              }
+            }
+            if (state.status === "done") {
+              return {
+                ok: false as const,
+                error: `swarm.close error: swarm ${swarmId} is already done; use swarm_reopen to reopen it.`,
+              }
+            }
+            const now = Date.now()
+            state.status = "closing"
+            state.closedAt = now
+            state.graceUntil = now + graceMs
+            await writeState(ctx, swarmId, state)
+            return { ok: true as const, graceUntil: state.graceUntil }
+          })
+          if (!flipped?.ok)
+            return textResult(flipped?.error ?? `swarm.close error: could not close ${swarmId}.`)
+          const lines = [
+            `Swarm ${swarmId} is closing.`,
+            `Status: closing`,
+            `graceUntil: ${new Date(Number(flipped.graceUntil)).toISOString()}`,
+            `graceMs: ${outcome.graceMs}`,
+          ]
+          if (Array.isArray(outcome.unreadMembers) && outcome.unreadMembers.length) {
+            lines.push(`Warning: members with unread posts: ${outcome.unreadMembers.join(", ")}.`)
+          }
+          return textResult(lines.join("\n"))
+        }
         let reportLine = ""
         try {
           const snap = await writeExportSnapshot(ctx, swarmId)
@@ -732,6 +963,74 @@ export function registerWriteTools(ctx: any, editor: any): void {
         return textResult(lines.join("\n"))
       } catch (e) {
         return textResult(`swarm.close error: ${msg(e)}`)
+      }
+    },
+  })
+
+  editor.add({
+    name: "reopen",
+    description: "Reopen a closing or done swarm: back to open, grace cleared, done members revive to running. Coordinator only.",
+    input: {
+      type: "object",
+      properties: { swarmId: { type: "string" } },
+      required: ["swarmId"],
+      additionalProperties: false,
+    },
+    options: TOOL_OPTIONS,
+    async execute(input: any, context: any) {
+      await assertPermission(ctx, context, "swarm_reopen")
+      try {
+        const swarmId = String(input.swarmId || "")
+        const caller = String(context?.sessionID || "")
+        const outcome: any = await withQueue(swarmId, async () => {
+          const state = await readState(ctx, swarmId)
+          if (caller !== String(state.coordinatorSessionID || "")) {
+            return {
+              ok: false as const,
+              error: `swarm.reopen error: coordinator only; caller is not the coordinator of ${swarmId}.`,
+            }
+          }
+          if (state.status !== "closing" && state.status !== "done") {
+            return {
+              ok: false as const,
+              error: `swarm.reopen error: swarm ${swarmId} is ${state.status}; only a closing or done swarm can be reopened.`,
+            }
+          }
+          const revivedMembers: string[] = []
+          for (const [memberName, memberValue] of Object.entries(state.members ?? {})) {
+            const member = (memberValue ?? {}) as any
+            if (member && !member.killed && member.status === "done") {
+              member.status = "running"
+              revivedMembers.push(memberName)
+            }
+          }
+          state.status = "open"
+          delete state.graceUntil
+          await writeState(ctx, swarmId, state)
+          return {
+            ok: true as const,
+            status: "open" as const,
+            revivedMembers,
+            members: rosterOf(state),
+          }
+        })
+        if (!outcome?.ok)
+          return textResult(outcome?.error ?? `swarm.reopen error: could not reopen ${swarmId}.`)
+        return textResult(
+          JSON.stringify(
+            {
+              swarmId,
+              status: outcome.status,
+              graceUntil: null,
+              revivedMembers: outcome.revivedMembers,
+              members: outcome.members,
+            },
+            null,
+            2,
+          ),
+        )
+      } catch (e) {
+        return textResult(`swarm.reopen error: ${msg(e)}`)
       }
     },
   })

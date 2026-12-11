@@ -106,13 +106,243 @@ export async function writeState(ctx: any, id: string, state: any): Promise<void
   await ctx.storage.set(`swarm/${id}/state`, state)
 }
 
-export async function readBoard(ctx: any, id: string): Promise<any[]> {
-  const value = await ctx.storage.get(`swarm/${id}/board`)
-  return Array.isArray(value) ? (value as any[]) : []
+export function postKey(id: string, seq: number): string {
+  return `swarm/${id}/post/${String(Math.floor(Number(seq) || 0)).padStart(10, "0")}`
+}
+
+export function boardMax(state: any): number {
+  if (typeof state === "number" && Number.isFinite(state)) return Math.max(0, Math.floor(state))
+  const lastSeq = Number(state?.lastSeq || 0)
+  return Number.isFinite(lastSeq) && lastSeq > 0 ? Math.floor(lastSeq) : 0
+}
+
+async function storageRemove(ctx: any, key: string): Promise<void> {
+  if (typeof ctx?.storage?.remove === "function") await ctx.storage.remove(key)
+  else if (typeof ctx?.storage?.delete === "function") await ctx.storage.delete(key)
+  else await ctx.storage.set(key, null)
+}
+
+function scanEntries(result: any): any[] {
+  return Array.isArray(result) ? result : (result?.entries ?? result?.items ?? result?.rows ?? [])
+}
+
+function scanNext(result: any, after: any): any {
+  let next: any = result?.next ?? result?.cursor ?? result?.nextCursor ?? result?.after
+  if (next && typeof next === "object") next = next.after ?? next.cursor ?? next.next ?? undefined
+  if (!next || next === after) return undefined
+  return next
+}
+
+async function scanAll(ctx: any, prefix: string): Promise<any[]> {
+  const out: any[] = []
+  let after: any = undefined
+  let guard = 0
+  while (guard++ < 1000) {
+    const args: Record<string, any> = { prefix, limit: 100 }
+    if (after !== undefined) args.after = after
+    let result: any
+    try {
+      result = await ctx.storage.scan(args)
+    } catch {
+      break
+    }
+    for (const entry of scanEntries(result)) out.push(entry)
+    const next = scanNext(result, after)
+    if (next === undefined) break
+    after = next
+  }
+  return out
+}
+
+function sortPosts(posts: any[]): any[] {
+  return [...posts].sort((a, b) => Number(a?.seq || 0) - Number(b?.seq || 0))
+}
+
+function scanEntryValue(entry: any): any {
+  if (entry && typeof entry === "object") {
+    if (entry.value && typeof entry.value === "object") return entry.value
+    if (entry.post && typeof entry.post === "object") return entry.post
+    if (Number.isFinite(Number(entry.seq))) return entry
+  }
+  return undefined
+}
+
+function seqFromPostKey(key: string): number {
+  const match = /\/post\/(\d+)$/.exec(key || "")
+  return match ? Number(match[1]) : NaN
+}
+
+function backfillPostIds(stateObj: any, posts: any[]): void {
+  if (!stateObj || typeof stateObj !== "object") return
+  if (!stateObj.postIds || typeof stateObj.postIds !== "object" || Array.isArray(stateObj.postIds)) {
+    stateObj.postIds = {}
+  }
+  for (const post of posts ?? []) {
+    if (post?.postId) stateObj.postIds[String(post.postId)] = Number(post.seq)
+  }
+}
+
+export async function putPost(ctx: any, id: string, post: any): Promise<any> {
+  const seq = Number(post?.seq)
+  if (!Number.isFinite(seq)) throw new Error("putPost requires a post with a numeric seq")
+  await ctx.storage.set(postKey(id, seq), post)
+  return post
+}
+
+export async function readBoard(ctx: any, id: string, state?: any): Promise<any[]> {
+  const legacy = await ctx.storage.get(`swarm/${id}/board`)
+  if (Array.isArray(legacy) && legacy.length > 0) {
+    return sortPosts(legacy as any[])
+  }
+  // No legacy board, or an empty legacy board left by init or rename: read
+  // per-post keys so new posts are not hidden behind an empty board key.
+  const posts: any[] = []
+  const seenSeqs = new Set<number>()
+  const pushPost = (value: any, key: string) => {
+    if (!value || typeof value !== "object") return
+    const seq = Number.isFinite(Number(value.seq)) ? Number(value.seq) : seqFromPostKey(key)
+    if (Number.isFinite(seq)) {
+      if (seenSeqs.has(seq)) return
+      seenSeqs.add(seq)
+      posts.push({ ...value, seq })
+    } else {
+      posts.push(value)
+    }
+  }
+  if (typeof ctx?.storage?.scan === "function") {
+    const prefix = `swarm/${id}/post/`
+    const entries = await scanAll(ctx, prefix)
+    for (const entry of entries) {
+      const key = typeof entry?.key === "string" ? entry.key : ""
+      if (key && !key.startsWith(prefix)) continue
+      let value = scanEntryValue(entry)
+      if ((!value || typeof value !== "object") && key) {
+        try {
+          value = await ctx.storage.get(key)
+        } catch {
+          value = undefined
+        }
+      }
+      pushPost(value, key)
+    }
+  } else if (state && Number.isFinite(Number(state.lastSeq))) {
+    const maxSeq = Math.floor(Number(state.lastSeq))
+    for (let seq = 1; seq <= maxSeq; seq++) {
+      let value: any
+      try {
+        value = await ctx.storage.get(postKey(id, seq))
+      } catch {
+        value = undefined
+      }
+      pushPost(value, postKey(id, seq))
+    }
+  }
+  return sortPosts(posts)
 }
 
 export async function writeBoard(ctx: any, id: string, posts: any[]): Promise<void> {
   await ctx.storage.set(`swarm/${id}/board`, posts)
+}
+
+export async function migrateLegacyBoard(ctx: any, id: string, state?: any): Promise<any[]> {
+  const legacy = await ctx.storage.get(`swarm/${id}/board`)
+  const statePassed = !!(state && typeof state === "object")
+  let currentState: any = statePassed ? state : undefined
+  const loadStateIfNeeded = async () => {
+    if (currentState) return currentState
+    try {
+      currentState = await readState(ctx, id)
+    } catch {
+      currentState = undefined
+    }
+    return currentState
+  }
+  if (!Array.isArray(legacy)) {
+    const posts = await readBoard(ctx, id, currentState)
+    if (!statePassed) await loadStateIfNeeded()
+    backfillPostIds(currentState, posts)
+    if (!statePassed && currentState) {
+      try {
+        await writeState(ctx, id, currentState)
+      } catch {}
+    }
+    return posts
+  }
+  const originalLegacy = legacy as any[]
+  const posts = sortPosts(originalLegacy)
+  for (let i = 0; i < posts.length; i++) {
+    const post = posts[i]
+    const seq = Number.isFinite(Number(post?.seq)) ? Number(post.seq) : i + 1
+    posts[i] = { ...post, seq }
+    await putPost(ctx, id, posts[i])
+  }
+  await ctx.storage.set(`swarm/${id}/board.legacy`, originalLegacy)
+  await storageRemove(ctx, `swarm/${id}/board`)
+  if (!statePassed) await loadStateIfNeeded()
+  backfillPostIds(currentState, posts)
+  if (!statePassed && currentState) {
+    try {
+      await writeState(ctx, id, currentState)
+    } catch {}
+  }
+  if (posts.length === 0) {
+    const scanned = await readBoard(ctx, id, currentState)
+    if (scanned.length > 0) {
+      backfillPostIds(currentState, scanned)
+      if (!statePassed && currentState) {
+        try {
+          await writeState(ctx, id, currentState)
+        } catch {}
+      }
+      return scanned
+    }
+  }
+  return posts
+}
+
+export async function copySwarmPosts(ctx: any, oldId: string, newId: string): Promise<number> {
+  let copied = 0
+  const prefix = `swarm/${oldId}/post/`
+  if (typeof ctx?.storage?.scan === "function") {
+    const entries = await scanAll(ctx, prefix)
+    for (const entry of entries) {
+      const key = typeof entry?.key === "string" ? entry.key : ""
+      if (key && !key.startsWith(prefix)) continue
+      let value = scanEntryValue(entry)
+      if ((!value || typeof value !== "object") && key) {
+        try {
+          value = await ctx.storage.get(key)
+        } catch {
+          value = undefined
+        }
+      }
+      if (!value || typeof value !== "object") continue
+      const suffix = key ? key.slice(prefix.length) : String(Math.floor(Number(value.seq) || 0)).padStart(10, "0")
+      if (!suffix) continue
+      await ctx.storage.set(`swarm/${newId}/post/${suffix}`, value)
+      copied++
+    }
+  } else {
+    let oldState: any
+    try {
+      oldState = await readState(ctx, oldId)
+    } catch {}
+    const posts = await readBoard(ctx, oldId, oldState)
+    for (const post of posts) {
+      if (!Number.isFinite(Number(post?.seq))) continue
+      await putPost(ctx, newId, post)
+      copied++
+    }
+  }
+  for (const suffix of ["board", "board.legacy"]) {
+    try {
+      const value = await ctx.storage.get(`swarm/${oldId}/${suffix}`)
+      if (value !== undefined && value !== null) {
+        await ctx.storage.set(`swarm/${newId}/${suffix}`, value)
+      }
+    } catch {}
+  }
+  return copied
 }
 
 export async function mirrorPost(ctx: any, id: string, post: any): Promise<void> {
@@ -141,9 +371,9 @@ export async function initSwarm(
     projectHash: projectHash(ctx),
     members: {},
     cursors: {},
+    postIds: {},
   }
   await writeState(ctx, id, state)
-  await writeBoard(ctx, id, [])
   const dir = swarmDir(ctx, id)
   await fs.mkdir(dir, { recursive: true })
   await fs.writeFile(join(dir, "board.jsonl"), "", "utf8")
@@ -245,6 +475,100 @@ export function resolveTarget(
   return { sessionID: m.sessionID, killed, generation: Number(m.generation || 0) || 0 }
 }
 
+function buildExportMarkdown(state: any, board: any[]): string {
+  const members = Object.entries(state.members ?? {}).map(([name, memberValue]: any) => {
+    const m = (memberValue ?? {}) as any
+    const live = !!m && !m.killed && (m.status === "running" || m.status === "pending")
+    return `| ${name} | ${redactSessionID(m?.sessionID)} | ${m?.agent || ""} | ${m?.status || ""} | ${live ? "live" : "not live"} |`
+  })
+  const lines = [
+    `# Swarm postmortem - ${state.id}`,
+    "",
+    `- Created: ${state.createdAt || ""}`,
+    `- exportedAt: ${new Date().toISOString()}`,
+    `- Status: ${state.status || ""}`,
+    `- Last post: ${Number(state.lastSeq || 0)} at ${
+      state.lastPostAt ? new Date(Number(state.lastPostAt)).toISOString() : "never"
+    }`,
+    `- Project hash: ${state.projectHash || ""}`,
+    "",
+    "## Members",
+    "",
+    "| Name | Session | Agent | Status | Live |",
+    "| --- | --- | --- | --- | --- |",
+    ...members,
+    "",
+    "## Board",
+    "",
+    ...board.map(
+      (p: any) =>
+        `### #${p.seq} ${p.from} ${new Date(Number(p.ts)).toISOString()}` +
+        `${p.mentions?.length ? ` (mentions: ${p.mentions.map((m: string) => "@" + m).join(", ")})` : ""}\n\n${p.text}\n`,
+    ),
+  ]
+  return lines.join("\n")
+}
+
+async function writeExportFile(
+  ctx: any,
+  id: string,
+  state: any,
+  board: any[],
+): Promise<{ path: string; markdown: string }> {
+  const markdown = buildExportMarkdown(state, board)
+  const dir = swarmDir(ctx, id)
+  await fs.mkdir(dir, { recursive: true })
+  const path = join(dir, "report.md")
+  await fs.writeFile(path, markdown, "utf8")
+  return { path, markdown }
+}
+
+export async function exportSnapshot(
+  ctx: any,
+  id: string,
+  opts?: { coordinatorSessionID?: string; state?: any; board?: any[] },
+): Promise<{ path: string; markdown: string }> {
+  if (opts?.state && typeof opts.state === "object") {
+    if (
+      opts.coordinatorSessionID !== undefined &&
+      String(opts.coordinatorSessionID || "") !== String(opts.state.coordinatorSessionID || "")
+    ) {
+      throw new Error(`swarm.export error: coordinator only; caller is not the coordinator of ${id}.`)
+    }
+    const board = Array.isArray(opts.board) ? opts.board : await readBoard(ctx, id, opts.state)
+    return writeExportFile(ctx, id, opts.state, board)
+  }
+  return withQueue(id, async () => {
+    const state = await readState(ctx, id)
+    if (
+      opts?.coordinatorSessionID !== undefined &&
+      String(opts.coordinatorSessionID || "") !== String(state.coordinatorSessionID || "")
+    ) {
+      throw new Error(`swarm.export error: coordinator only; caller is not the coordinator of ${id}.`)
+    }
+    const board = await readBoard(ctx, id, state)
+    return writeExportFile(ctx, id, state, board)
+  })
+}
+
+export async function finalizeClose(ctx: any, id: string, stateOrNow?: any): Promise<boolean> {
+  let now = Date.now()
+  let state: any
+  if (typeof stateOrNow === "number" && Number.isFinite(stateOrNow)) now = stateOrNow
+  else if (stateOrNow && typeof stateOrNow === "object") state = stateOrNow
+  if (!state) state = await readState(ctx, id)
+  if (state?.status !== "closing") return false
+  const graceRaw = state.graceUntil ?? state.closeGraceUntil ?? state.closingUntil ?? state.graceEndsAt ?? 0
+  const graceUntil = timeMsOf(graceRaw)
+  if (now < graceUntil) return false
+  state.status = "done"
+  for (const member of Object.values(state.members ?? {}) as any[]) {
+    if (member && !member.killed && member.status !== "killed") member.status = "done"
+  }
+  await writeState(ctx, id, state)
+  return true
+}
+
 export async function writeExportSnapshot(
   ctx: any,
   id: string,
@@ -261,41 +585,8 @@ export async function writeExportSnapshot(
         error: `swarm.export error: coordinator only; caller is not the coordinator of ${id}.`,
       }
     }
-    const board = await readBoard(ctx, id)
-    const members = Object.entries(state.members ?? {}).map(([name, memberValue]: any) => {
-      const m = (memberValue ?? {}) as any
-      const live = !!m && !m.killed && (m.status === "running" || m.status === "pending")
-      return `| ${name} | ${redactSessionID(m?.sessionID)} | ${m?.agent || ""} | ${m?.status || ""} | ${live ? "live" : "not live"} |`
-    })
-    const lines = [
-      `# Swarm postmortem - ${state.id}`,
-      "",
-      `- Created: ${state.createdAt || ""}`,
-      `- exportedAt: ${new Date().toISOString()}`,
-      `- Status: ${state.status || ""}`,
-      `- Last post: ${Number(state.lastSeq || 0)} at ${
-        state.lastPostAt ? new Date(Number(state.lastPostAt)).toISOString() : "never"
-      }`,
-      `- Project hash: ${state.projectHash || ""}`,
-      "",
-      "## Members",
-      "",
-      "| Name | Session | Agent | Status | Live |",
-      "| --- | --- | --- | --- | --- |",
-      ...members,
-      "",
-      "## Board",
-      "",
-      ...board.map(
-        (p: any) =>
-          `### #${p.seq} ${p.from} ${new Date(Number(p.ts)).toISOString()}` +
-          `${p.mentions?.length ? ` (mentions: ${p.mentions.map((m: string) => "@" + m).join(", ")})` : ""}\n\n${p.text}\n`,
-      ),
-    ]
-    const dir = swarmDir(ctx, id)
-    await fs.mkdir(dir, { recursive: true })
-    const path = join(dir, "report.md")
-    await fs.writeFile(path, lines.join("\n"), "utf8")
+    const board = await readBoard(ctx, id, state)
+    const { path } = await writeExportFile(ctx, id, state, board)
     return { ok: true as const, path }
   })
 }
