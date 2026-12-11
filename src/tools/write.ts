@@ -101,7 +101,7 @@ function parseDispatchResult(raw: any): DispatchResult {
 export function registerWriteTools(ctx: any, editor: any): void {
   editor.add({
     name: "create",
-    description: "Initialize a new swarm board and return its id. Optional name sets the title and slug. Depth: a primary caller found in no swarm creates depth 0; a live member of an existing swarm creates depth+1; depth above 1 is rejected.",
+    description: "Initialize a new swarm board and return its id. Optional name sets the title and slug. Depth: a primary caller found in no swarm creates depth 0; a live member of an existing swarm creates depth+1; depth above 10 is rejected.",
     input: {
       type: "object",
       properties: { name: { type: "string" } },
@@ -114,9 +114,9 @@ export function registerWriteTools(ctx: any, editor: any): void {
         const caller = String(context?.sessionID || "")
         const existingStates = await scanAllStates(ctx)
         const depth = createDepthForCaller(existingStates, caller)
-        if (depth > 1) {
+        if (depth > 10) {
           throw new Error(
-            `swarm.create error: permission denied; depth cap exceeded; caller ${redactSessionID(caller)} would create a swarm at depth ${depth} (max 1).`,
+            `swarm.create error: permission denied; depth cap exceeded; caller ${redactSessionID(caller)} would create a swarm at depth ${depth} (max 10).`,
           )
         }
         const id = await initSwarm(ctx, context?.sessionID, { nameHint: name, title: name, depth })

@@ -28,7 +28,7 @@ Version 0.2.0. TypeScript ESM, no build step. OpenCode loads the `.ts` files dir
 - No new per-agent flags. Semantics are baked in by role (coordinator, verifier, worker, monitor). Numeric inputs with safe defaults (`timeoutMs`, `graceMs`, `limit`, `after`) are the only knobs.
 - Every tool returns the envelope: success `{ok:true, ...payload}`, failure `{ok:false, error:{code, message}}`.
 - Mutating swarm tools in a swarm are coordinator-only, enforced in plugin code by session identity. Frontmatter denies are a second layer, not the boundary.
-- Spawn depth is capped: depth 0 swarm, members may create depth 1 scratch swarms, depth above 1 is rejected.
+- Spawn depth is capped at 10: primary coordinators create depth 0 swarms, a live member creating a swarm makes depth+1 (deepest live membership in a non-done swarm plus 1; coordinator-only callers create depth 0, done swarms are ignored, and a missing depth reads as 0), and depth above 10 is rejected. Meta-coordinator chains are supported up to depth 10, each level coordinator being a member of the parent swarm and coordinator of its own; in practice only agents whose frontmatter allows `swarm_create` can climb (verifier and coordinator profiles), while worker and monitor profiles deny create.
 - Storage: one key per post (`swarm/<id>/post/<seq>`), `lastSeq` on state is authoritative, legacy board arrays still read and migrate on first post with the original parked at `board.legacy`.
 - Close has a grace window (`closing` state) where final reports are still accepted, then watchdog finalizes to `done` and auto-exports. `reopen` revives.
 
