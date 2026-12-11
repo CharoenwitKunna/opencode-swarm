@@ -61,7 +61,12 @@ export function sessionIDOfEvent(event: any): string {
 }
 
 // Apply one event to the activity maps. Start events mark the session
-// running; end events remove it from running but keep lastAt. Unknown
+// running and refresh lastAt. End events remove it from running and keep
+// the last start timestamp unchanged: refreshing lastAt at execution end
+// would extend suppression by a full stall window after work finishes,
+// delaying the post-work stall nudge to end+stallMs plus sweep phase
+// (Phase B live regression: execution ended anchor+39.6s, detection
+// slipped to anchor+60s under the refresh-on-end behavior). Unknown
 // types are ignored. Returns true when a session id was applied.
 export function applyActivityEvent(activity: SessionActivity, event: any, now: number = Date.now()): boolean {
   if (!activity || !event || typeof event !== "object") return false
@@ -71,13 +76,16 @@ export function applyActivityEvent(activity: SessionActivity, event: any, now: n
   if (!isStart && !isEnd) return false
   const sid = sessionIDOfEvent(event)
   if (!sid) return false
-  const created = Number(event.created)
-  const at = Number.isFinite(created) && created > 0 ? created : now
   if (!activity.running) activity.running = new Set<string>()
   if (!activity.lastAt) activity.lastAt = new Map<string, number>()
-  activity.lastAt.set(sid, at)
-  if (isStart) activity.running.add(sid)
-  else activity.running.delete(sid)
+  if (isStart) {
+    const created = Number(event.created)
+    const at = Number.isFinite(created) && created > 0 ? created : now
+    activity.lastAt.set(sid, at)
+    activity.running.add(sid)
+  } else {
+    activity.running.delete(sid)
+  }
   return true
 }
 
@@ -358,6 +366,11 @@ async function sweep(ctx: any, stallMs: number, activity: SessionActivity): Prom
         } catch {}
       }
       if (outcome?.target) {
+        // Dispatch-time log: separates detection time from steer delivery
+        // time in live runs (delivery lands at the target step boundary).
+        console.log(
+          `[opencode-swarm] watchdog stall detected swarm=${id} target=${outcome.target.name} idleMs=${outcome.target.idleMs} at=${Date.now()}`,
+        )
         const wakeText =
           `Swarm board: no activity in swarm ${id} for ${outcome.target.idleMs}s. ` +
           `Call swarm_status, identify the stalled member, and post one nudge. Do not do technical work. ` +
