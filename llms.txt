@@ -1,0 +1,22 @@
+# opencode-swarm
+
+> OpenCode V2 plugin that runs a swarm of named subagents over a shared message board. A coordinator session splits a task into pieces with disjoint file ownership, spawns one worker session per piece, and a verifier reviews diffs before anything lands. Coordination happens through board posts: mentioning a member wakes it with steer delivery. Dependency-gated spawning (depends_on), stable member IDs, group and pool addressing, close grace with reopen, per-post board storage with legacy migration, and a uniform ok/error envelope on every tool are built in.
+
+## Docs
+
+- [README](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/README.md): install, tool table (15 tools), protocol, authorization matrix, known limits
+- [AGENTS.md](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/AGENTS.md): architecture invariants, conventions, testing, how to add a tool
+
+## Source
+
+- [index.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/index.ts): plugin entry, /swarm command, wiring
+- [store.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/store.ts): state and per-post storage, mutation queue, cursors, member records, IDs
+- [wake.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/wake.ts): mention parsing and resolution, steer delivery, wake outbox
+- [watchdog.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/watchdog.ts): stall detection, nudges, pending-wake retries, close finalization
+- [protocol.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/protocol.ts): coordinator protocol and worker brief text
+- [tools-shared.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/tools-shared.ts): permission asserts and error envelope helpers
+- [tools-write.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/tools-write.ts): create, rename, spawn, rebrief, post, kill, close, reopen, adopt
+- [tools-read.ts](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/tools-read.ts): board_read, wait_until_mention, status, list, export
+- [agents/swarm-worker.md](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/agents/swarm-worker.md): worker agent profile
+- [agents/swarm-verifier.md](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/agents/swarm-verifier.md): verifier agent profile
+- [agents/swarm-monitor.md](https://github.com/CharoenwitKunna/opencode-swarm/blob/main/agents/swarm-monitor.md): monitor agent profile
