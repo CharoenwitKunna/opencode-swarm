@@ -1,16 +1,11 @@
 /**
- * Read tools for opencode-swarm: board_read, status, wait, list,
- * export and merge_preview registrations.
+ * Read tools for opencode-swarm: board_read, status, wait, list
+ * and export registrations.
  */
 
-import { execFile } from "node:child_process"
-import { isAbsolute, relative, resolve, sep } from "node:path"
-import { promisify } from "node:util"
 import { boardMaxOf, config, cursorOf, exportSnapshot, memberBySession, projectHash, readBoard, readState, redactSessionID, swarmDir, timeMsOf, withQueue, writeState } from "./store.ts"
 import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, textResult, TOOL_OPTIONS } from "./tools-shared.ts"
 import { senderName } from "./wake.ts"
-
-const execFileAsync = promisify(execFile)
 
 function normalizeFromList(inputFrom: any): string[] {
   const rawList: any[] = Array.isArray(inputFrom) ? inputFrom : typeof inputFrom === "string" && inputFrom ? [inputFrom] : []
@@ -153,27 +148,43 @@ export function registerReadTools(ctx: any, editor: any): void {
         const containsFilter = typeof input.contains === "string" ? input.contains : ""
         const outcome: any = await withQueue(swarmId, async () => {
           const state = await readState(ctx, swarmId)
-          const board = await readBoard(ctx, swarmId, state)
-          const latest = boardMaxOf(board)
+          const stateLastSeq = Math.max(0, Math.floor(Number(state.lastSeq || 0) || 0))
           const callerName = senderName(state, sender)
           if (!callerName) {
             return {
               error: `swarm.board_read error: ${redactSessionID(sender)} is not the coordinator or a live member of ${swarmId}.`,
             }
           }
+          const inputAfterGiven = Number.isFinite(input.after)
+          const storedRaw = cursorOf(state, sender)
+          const clampSeq = (v: number, max: number) => Math.min(Math.max(0, v), max)
+          // Ranged read: fetch only seq > effective after. countOnly without
+          // an explicit after fetches from 0 so its filtered count still
+          // covers the whole board; with explicit after > 0 the count is
+          // over that range and latest comes from state.lastSeq.
+          const fetchAfter = countOnly
+            ? inputAfterGiven
+              ? clampSeq(Number(input.after), stateLastSeq)
+              : 0
+            : clampSeq(inputAfterGiven ? Number(input.after) : storedRaw, stateLastSeq)
+          const board = await readBoard(ctx, swarmId, state, fetchAfter)
+          const latest = Math.max(stateLastSeq, boardMaxOf(board))
           const stored = cursorOf(state, sender, latest)
+          const after = clampSeq(inputAfterGiven ? Number(input.after) : stored, latest)
+          const unread =
+            fetchAfter <= stored
+              ? board.filter((p: any) => Number(p.seq) > stored).length
+              : Math.max(0, latest - stored)
           if (countOnly) {
-            const filteredAll = applyBoardFilters(board, {
+            const countBase = board.filter((p: any) => Number(p.seq) > (inputAfterGiven ? after : 0))
+            const filteredAll = applyBoardFilters(countBase, {
               fromList,
               mentionsMe: mentionsMeFilter,
               callerName,
               contains: containsFilter,
             })
-            const unreadCount = board.filter((p: any) => Number(p.seq) > stored).length
-            return { count: filteredAll.length, latest, unread: unreadCount, cursor: stored }
+            return { count: filteredAll.length, latest, unread, cursor: stored }
           }
-          const afterRaw = Number.isFinite(input.after) ? Number(input.after) : stored
-          const after = Math.min(Math.max(0, afterRaw), latest)
           const matching = applyBoardFilters(board.filter((p: any) => Number(p.seq) > after), {
             fromList,
             mentionsMe: mentionsMeFilter,
@@ -185,9 +196,7 @@ export function registerReadTools(ctx: any, editor: any): void {
           // Pure history read: the cursor is never advanced or persisted
           // here. The effective start for waits derives from lastWakeSeq
           // and poster activity instead.
-          const cursor = stored
-          const unread = board.filter((p: any) => Number(p.seq) > cursor).length
-          return { posts, hasMore, latest, after, cursor, unread }
+          return { posts, hasMore, latest, after, cursor: stored, unread }
         })
         if (outcome?.error) return errResult(errorCodeFor(String(outcome.error)), String(outcome.error))
         return okResult(outcome)
@@ -236,10 +245,8 @@ export function registerReadTools(ctx: any, editor: any): void {
       let latestSeq = 0
       try {
         let state: any
-        let board: any[] = []
         try {
           state = await readState(ctx, swarmId)
-          board = await readBoard(ctx, swarmId, state)
         } catch (e) {
           return errFrom(e, "swarm.wait_until_mention error: ")
         }
@@ -250,12 +257,14 @@ export function registerReadTools(ctx: any, editor: any): void {
             `swarm.wait_until_mention error: ${redactSessionID(caller)} is not the coordinator or a live member of ${swarmId}.`,
           )
         }
-        latestSeq = boardMaxOf(board)
+        latestSeq = Math.max(0, Math.floor(Number(state.lastSeq || 0) || 0))
         const startSeq = afterGiven
           ? Math.max(0, afterVal)
           : Math.max(cursorOf(state, caller, latestSeq), lastWakeSeqOf(state, callerName, { sessionID: caller }))
         registered = await registerActiveWaiterBestEffort(caller, swarmId, startSeq, started, fromList)
         while (true) {
+          const board = await readBoard(ctx, swarmId, state, startSeq).catch(() => [] as any[])
+          latestSeq = Math.max(latestSeq, Math.max(0, Math.floor(Number(state.lastSeq || 0) || 0)), boardMaxOf(board))
           const matches = board.filter((p: any) => {
             if (Number(p.seq) <= startSeq) return false
             const mentions = Array.isArray(p.mentions)
@@ -305,11 +314,9 @@ export function registerReadTools(ctx: any, editor: any): void {
           await new Promise((resolvePromise) => setTimeout(resolvePromise, 250))
           try {
             state = await readState(ctx, swarmId)
-            board = await readBoard(ctx, swarmId, state)
           } catch {
             return okResult({ posts: [], latestSeq, timedOut: false, aborted: true })
           }
-          latestSeq = boardMaxOf(board)
           const nextCallerName = senderName(state, caller)
           if (!nextCallerName) {
             return errResult(
@@ -497,80 +504,6 @@ export function registerReadTools(ctx: any, editor: any): void {
       } catch (e) {
         return errFrom(e, "swarm.list error: ")
       }
-    },
-  })
-
-  editor.add({
-    name: "merge_preview",
-    description:
-      "Git preview: status --short, diff --stat, and merge-tree --write-tree if branch given. --write-tree writes tree objects to the object database; working tree untouched. No merge, commit, or push.",
-    input: {
-      type: "object",
-      properties: {
-        repo: { type: "string" },
-        branch: { type: "string" },
-      },
-      additionalProperties: false,
-    },
-    options: TOOL_OPTIONS,
-    async execute(input: any, context: any) {
-      try {
-        await assertPermission(ctx, context, "swarm_merge_preview", [String(input?.repo || ".")])
-      } catch (e) {
-        return errResult("unauthorized", `swarm.merge_preview error: ${msg(e)}`)
-      }
-      const rawRepo = typeof input?.repo === "string" ? input.repo : ""
-      const rawBranch = typeof input?.branch === "string" ? input.branch : ""
-      if (rawRepo.trim().startsWith("-")) {
-        return errResult("invalid_input", `swarm.merge_preview error: repo must not start with "-".`)
-      }
-      if (rawBranch.trim().startsWith("-")) {
-        return errResult("invalid_input", `swarm.merge_preview error: branch must not start with "-".`)
-      }
-      const baseDir =
-        typeof ctx?.location?.directory === "string" && ctx.location.directory
-          ? ctx.location.directory
-          : "."
-      const resolvedBase = resolve(baseDir)
-      const repo = resolve(resolvedBase, rawRepo || ".")
-      const relToBase = relative(resolvedBase, repo)
-      const insideBase =
-        relToBase === "" ||
-        (relToBase !== ".." && !relToBase.startsWith(`..${sep}`) && !isAbsolute(relToBase))
-      if (!insideBase) {
-        return errResult(
-          "invalid_input",
-          `swarm.merge_preview error: repo "${repo}" is outside the project directory "${resolvedBase}".`,
-        )
-      }
-      const gitPrefix = ["--no-pager", "-c", "core.fsmonitor=false", "-c", "core.pager=cat"]
-      const jobs: Array<{ label: string; args: string[] }> = [
-        { label: "status", args: [...gitPrefix, "-C", repo, "status", "--short"] },
-        { label: "diff", args: [...gitPrefix, "-C", repo, "diff", "--stat"] },
-      ]
-      if (rawBranch) {
-        jobs.unshift({
-          label: "merge-tree",
-          args: [...gitPrefix, "-C", repo, "merge-tree", "--write-tree", "HEAD", rawBranch],
-        })
-      }
-      const out: string[] = [
-        "merge-preview: merge-tree --write-tree writes tree objects to the object database; working tree untouched. status and diff are read-only.",
-      ]
-      for (const job of jobs) {
-        try {
-          const { stdout, stderr } = await execFileAsync("git", job.args, {
-            timeout: 30000,
-            maxBuffer: 10 * 1024 * 1024,
-          })
-          out.push(`## ${job.label}\n${stdout}${stderr ? `\n(stderr) ${stderr}` : ""}`)
-        } catch (e: any) {
-          out.push(
-            `## ${job.label} (exit ${e?.code ?? "?"})\n${e?.stdout ?? ""}${e?.stderr ?? ""}\nerror: ${msg(e)}`,
-          )
-        }
-      }
-      return okResult({ repo, branch: rawBranch || null, output: out.join("\n\n") })
     },
   })
 

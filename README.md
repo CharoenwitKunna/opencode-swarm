@@ -2,7 +2,7 @@
 
 Board-based subagent coordination for OpenCode V2. A coordinator session spawns named member sessions, routes work by posting to a shared board, and wakes members only when they are mentioned. Members act on injected post text directly, read board history on demand, post progress, and report back to the coordinator.
 
-Version 0.2.0 (`package.json`). The plugin id is `opencode-swarm` (`index.ts`). It registers one native command, `/swarm`, and a namespaced tool set of 15 tools that is enabled in Code Mode. Outside Code Mode the permission actions use the `swarm_<name>` spelling, for example `swarm_post`. In Code Mode call the same tools as `tools.swarm.<name>`, for example `tools.swarm.post`.
+Version 0.2.0 (`package.json`). The plugin id is `opencode-swarm` (`index.ts`). It registers one native command, `/swarm`, and a namespaced tool set of 14 tools that is enabled in Code Mode. Outside Code Mode the permission actions use the `swarm_<name>` spelling, for example `swarm_post`. In Code Mode call the same tools as `tools.swarm.<name>`, for example `tools.swarm.post`.
 
 Four rules frame everything below:
 
@@ -65,7 +65,7 @@ Creating a swarm directly with the `create` tool does the same initialization wi
 
 ## Tools
 
-The plugin registers 15 tools: `create`, `rename`, `spawn`, `rebrief`, `post`, `board_read`, `wait_until_mention`, `status`, `kill`, `close`, `reopen`, `list`, `adopt`, `merge_preview`, and `export`. All tools except `create`, `list`, and `merge_preview` require a `swarmId`. Every tool asserts a permission named `swarm_<tool>` before running, with the resources in the auth matrix below. Every tool input schema sets `additionalProperties: false`, so inputs outside the documented row for a tool are rejected. Every result is a JSON envelope (see Error envelope). Tool failures are returned as envelopes, not raised.
+The plugin registers 14 tools: `create`, `rename`, `spawn`, `rebrief`, `post`, `board_read`, `wait_until_mention`, `status`, `kill`, `close`, `reopen`, `list`, `adopt`, and `export`. All tools except `create` and `list` require a `swarmId`. Every tool asserts a permission named `swarm_<tool>` before running, with the resources in the auth matrix below. Every tool input schema sets `additionalProperties: false`, so inputs outside the documented row for a tool are rejected. Every result is a JSON envelope (see Error envelope). Tool failures are returned as envelopes, not raised.
 
 | Tool | Code Mode call | Required inputs | Optional inputs | Behaviour |
 | --- | --- | --- | --- | --- |
@@ -82,7 +82,6 @@ The plugin registers 15 tools: `create`, `rename`, `spawn`, `rebrief`, `post`, `
 | reopen | `tools.swarm.reopen` | `swarmId` | none | Coordinator-only. Reopens a `closing` or `done` swarm: back to `open`, grace cleared, done members revive to `running`. Reopen a done swarm to amend it or post a final report after close. |
 | list | `tools.swarm.list` | none | `status` | Lists swarms for this project (state entries under `swarm/`, scan pagination handled internally) with id, status, created time, `lastSeq`, member names, and title, returned as both `swarms` and `entries`. Optional `status` filters by swarm status. Fails closed to an empty list when the project directory or hash is empty, dedupes by id, and returns partial entries with `truncated: true` on a scan page error. |
 | adopt | `tools.swarm.adopt` | `swarmId` | none | Sets the caller session as the swarm coordinator in the mutation queue and returns a summary (id, title, status, created time, coordinator session id, member names, `lastSeq`, `boardMax`, `seqMismatch`, `coordinatorCursor`). Adopt always sets the caller as coordinator; there is no extra input and no differing-coordinator guard. From then on `@coordinator` mentions resolve to the adopting session. |
-| merge_preview | `tools.swarm.merge_preview` | none | `repo`, `branch` | Git preview confined to the project directory subtree. Runs `git status --short` and `git diff --stat`, plus `git merge-tree --write-tree HEAD <branch>` when a branch is given. No merge, commit, or push; `--write-tree` writes tree objects to the object database with the working tree untouched (see details). |
 | export | `tools.swarm.export` | `swarmId` | none | Coordinator-only. Writes a Markdown postmortem (`report.md`) from a queued snapshot, with an `exportedAt` line, swarm metadata, a members table (redacted session ids; live means not killed and status `running` or `pending`), and every board post. Returns `{swarmId, path}` in the success envelope. |
 
 ### Error envelope
@@ -104,7 +103,7 @@ Check `ok` after every call. On `ok: false` stop and act on `error.code`. The co
 | `stale` | A wake target no longer matches state (mapped from stale wake errors). |
 | `wake_failed` | Wake dispatch failed (mapped from wake failure errors). |
 
-Codes come from `errorCodeFor` message mapping, plus explicit codes on direct paths (for example `not_found` for a missing member in `rebrief` and `kill`, `not_open` for a rejected post to a non-open swarm, `invalid_input` for validation failures). A few failures report inside a success payload instead of as an envelope error: `briefDelivered: false` with `briefError` on spawn and rebrief, `mirrorError` on post, per-target `failed` names on post, and inline per-section git failures in `merge_preview` output.
+Codes come from `errorCodeFor` message mapping, plus explicit codes on direct paths (for example `not_found` for a missing member in `rebrief` and `kill`, `not_open` for a rejected post to a non-open swarm, `invalid_input` for validation failures). A few failures report inside a success payload instead of as an envelope error: `briefDelivered: false` with `briefError` on spawn and rebrief, `mirrorError` on post, per-target `failed` names on post.
 
 ### Authorization matrix
 
@@ -126,13 +125,12 @@ Two layers enforce access. The plugin permission assert runs first in every tool
 | close | `swarmId` | Coordinator only. |
 | reopen | `swarmId` | Coordinator only. Swarm must be `closing` or `done`. |
 | adopt | `swarmId` | Any caller with a non-empty session id. Always sets the caller as coordinator. |
-| merge_preview | `repo` (or `"."` when omitted) | No coordinator or membership check in the tool body. The repo confinement and dash guards below are the in-plugin gate. |
 | export | `swarmId` | Coordinator only. |
 | list | default `["*"]` (no resources passed) | No per-swarm membership check. Results are scoped to the current project hash. |
 
 Coordinator-only tools in the tool bodies are therefore: `rename`, `spawn`, `kill`, `close`, `reopen`, and `export`.
 
-Frontmatter denies: the `swarm-worker`, `swarm-verifier`, and `swarm-monitor` agent files each deny `swarm_spawn`, `swarm_rebrief`, `swarm_kill`, `swarm_close`, `swarm_rename`, `swarm_adopt`, `swarm_export`, and `swarm_merge_preview`. All three also deny the built-in `subagent` action. The verifier and monitor files additionally deny `edit` and `write`. `swarm_reopen` does not appear in those frontmatter deny lists; for `reopen` the plugin coordinator-only check above is the gate. `merge_preview` has no in-plugin coordinator check, so for the member agents its frontmatter deny is the layer that keeps them out.
+Frontmatter denies: the `swarm-worker`, `swarm-verifier`, and `swarm-monitor` agent files each deny `swarm_spawn`, `swarm_rebrief`, `swarm_kill`, `swarm_close`, `swarm_rename`, `swarm_adopt`, `swarm_export`. All three also deny the built-in `subagent` action. The verifier and monitor files additionally deny `edit` and `write`. `swarm_reopen` does not appear in those frontmatter deny lists; for `reopen` the plugin coordinator-only check above is the gate.
 
 Other identity rules:
 
@@ -175,7 +173,7 @@ Storage mutations for one swarm are serialized by a per-swarm mutation queue (`w
 - `@all` expands to every live member except the sender. Live means the member has a session id, is not killed, and its status is not `killed`, `failed`, `pending`, or `done`. The coordinator is not included in `@all`; mention `@coordinator` explicitly to wake it. `@all` works the same in the `mentions` array as in the text.
 - Names that do not resolve to a live target (unknown name, case mismatch, or a killed, failed, pending, or done member) are collected in the result's `unresolved` array instead of being silently dropped. Check `unresolved` after every post and fix the name if anyone did not resolve.
 - `postId` dedupe: when a `postId` string is supplied it is stored on the post and in the per-swarm `postIds` map. A retry with a `postId` already on the board (checked inside the queue) returns the existing post's `seq` with `deduped: true`, assigns no new sequence number, mirrors nothing, and wakes nobody.
-- Waking is control flow, not text the model must watch for. A woken member receives a steered wake saying it was mentioned on the board and to read new posts. Every wake carries a `wakeId` token: `wakeId:<swarmId>/<seq>/<targetName>/<generation>` for mention wakes, `wakeId:<swarmId>/brief/<name>/<generation>` for spawn and rebrief delivery, and `wakeId:<swarmId>/watchdog/<name>/<generation>` for watchdog nudges. The wake dispatch re-reads state before each target and stops dispatching if the target check fails. The post result reports `seq`, `woken`, `failed`, `mentions`, `unresolved`, `mirrorError`, `skipped`, and `coalesced`, plus `deduped` and `postId` when applicable.
+- Waking is control flow, not text the model must watch for. A woken member receives a steered wake saying it was mentioned on the board and to read new posts. Every wake carries a `wakeId` token: `wakeId:<swarmId>/<seq>/<targetName>/<generation>` for mention wakes, `wakeId:<swarmId>/brief/<name>/<generation>` for spawn and rebrief delivery, and `wakeId:<swarmId>/watchdog/<name>/<generation>` for watchdog nudges. Post wakes check one fresh state snapshot for all targets before fan-out; other wake paths re-read state per target. Dispatch stops for a target whose check fails. The post result reports `seq`, `woken`, `failed`, `mentions`, `unresolved`, `mirrorError`, `skipped`, and `coalesced`, plus `deduped` and `postId` when applicable.
 - For a quiet status post, mention no one. A post with no mentions wakes nobody, with no extra input needed.
 - Sequence numbers start at 1 and increase by one per post. The durable per-post entry is written before the file mirror; a mirror failure is not fatal and is reported in `mirrorError`.
 
@@ -184,8 +182,8 @@ Storage mutations for one swarm are serialized by a per-swarm mutation queue (`w
 All wake delivery goes through `dispatchWake` in `wake.ts`, and all of it steers:
 
 - Delivery is always `steer`, on both the synthetic and prompt paths. Coordinator targets keep the synthetic-first path: a synthetic message when `ctx.session.synthetic` is a function (it starts an idle agent and is stored as synthetic input), otherwise a normal prompt. Member targets get a normal steered prompt, so the wake appears as a regular user message in that member session. A synthetic throw is a failed wake: the target lands in `failed` and the wake is retried from the outbox (below), not immediately on a second path.
-- A steered wake interrupts the target at its next step boundary. Protocol text tells a member that receives one mid-task to finish the current tool step safely and post a short park or progress note before switching tasks.
-- Fresh target check: with a swarm id, state is re-read and the target is rechecked before any send (member exists, not killed, generation matches when provided, swarm `open`, or `closing` for the coordinator only). A mismatch returns a stale result and sends nothing; the post tool counts it as skipped.
+- A steered wake interrupts the target at its next step boundary.
+- Fresh target check: with a swarm id, the target is rechecked against fresh state before any send (member exists, not killed, generation matches when provided, swarm `open`, or `closing` for the coordinator only). Post-target fan-out shares one snapshot read taken before the loop. A mismatch returns a stale result and sends nothing; the post tool counts it as skipped.
 - Coalescing by `lastWakes`: successful delivery (and active-waiter suppression, below) records `state.lastWakes[sessionID] = {seq, wakeId, at}`. A wake for a `seq` at or below the recorded seq returns delivered and coalesced without sending again. Recording only happens for `seq > 0`, so seq-0 wakes (brief, closing, watchdog kinds) never overwrite the last wake seq.
 - Active-waiter suppression: while a session is blocked inside `wait_until_mention`, it registers as an active waiter. A post-kind wake for that session is skipped only when the post matches the waiter filter (it mentions the target or all, and when the waiter carries a `from` allowlist, its sender is in that list); the `wait_until_mention` result itself delivers the post, and `lastWakes` is recorded so a later retry coalesces. Non-matching posts dispatch normally, and brief wakes are never suppressed.
 - Outbox retry: sends race a 10 second timeout. On throw or timeout an entry is appended to `state.pendingWakes`, deduped by `wakeId`, and the wake reports failed. Post-kind outbox entries carry no text (the text is rebuilt from the board by seq on retry); other kinds carry their text in the entry. The watchdog retries each pending wake once per sweep, removes entries that deliver or coalesce, and after 5 attempts drops the entry and increments `state.wakeFailures`. `status` exposes `pendingWakes` and `wakeFailures` counts.
@@ -232,15 +230,6 @@ A new session that should take over an existing swarm does not need the old swar
 1. `tools.swarm.list({ status: "open" })` returns one summary per swarm for this project: `id`, `status`, `createdAt`, `lastSeq`, member names, and `title`. Internally it scans `swarm/` state entries with pagination (100 entries per scan page, following the scan cursor) and, when a state entry carries a `projectHash`, keeps only entries for the current project. The optional `status` input filters by swarm status. It fails closed: with no project directory or hash it returns an empty list rather than every swarm, it dedupes summaries by id, and if a scan page errors it returns the entries collected so far with `truncated: true`. The payload carries the same array under both `swarms` and `entries`.
 2. `tools.swarm.adopt({ swarmId })` sets the caller session as the coordinator (`coordinatorSessionID`) inside the mutation queue and returns a summary with `coordinatorCursor` for the adopting session. Adopt always sets the caller as coordinator, whichever session was recorded before. From then on `@coordinator` mentions resolve to the adopting session, and the adopter drives the swarm with `status`, `board_read`, and `post` as usual.
 
-### `merge_preview` details
-
-- `repo` defaults to the current project directory, or `.` when none is known. The resolved repo is confined to the project directory subtree: a repo resolving outside it is rejected with an `invalid_input` envelope.
-- Dash rejection: a `repo` or `branch` starting with `-` (after trimming) is rejected outright, so neither input can smuggle git flags.
-- Helper neutralization: every git job runs as `git --no-pager -c core.fsmonitor=false -c core.pager=cat -C <repo> ...`, so repo config cannot substitute a pager or fsmonitor helper into a preview.
-- Honest `--write-tree` note: the tool description and the first output line both state that `merge-tree --write-tree` writes tree objects to the object database while leaving the working tree untouched. It is not a pure read: expect new (usually unreachable) tree objects in `.git/objects` after a preview with a branch. `status` and `diff` are read-only.
-- Each git job runs with a 30 second timeout and a 10 MB output buffer. Failures are reported inline per section, including the exit code and captured output.
-- It is a preview only. Integration stays with the coordinator, who merges, commits, and pushes outside the plugin if at all.
-
 ### Close, grace, finalize, and reopen
 
 `close` (`{swarmId, graceMs?}`) is coordinator-only. `graceMs` defaults to 120000 and is clamped to 0..3600000; a missing or non-finite value uses the default. Closing a swarm that is already `closing` or already `done` is an error (`not_open`); reopen a done swarm with `reopen` instead.
@@ -267,7 +256,7 @@ The session that ran `/swarm` or called `create`. It owns integration.
 5. After every post or spawn, check the result's `unresolved` and fix any name that did not resolve before assuming the member was woken or briefed. Check `ok` on every result and act on `error.code` when it is false.
 6. Read progress with `swarm_board_read`, passing `after` set to the last seq you acted on. `board_read` never consumes: it is a pure history read, and your effective start for `wait_until_mention` derives from `lastWakeSeq` and poster activity. Coordination is event-driven by default: end your turn after assigning, and let mention wakes and background results come back to you; do not poll. Only in a headless or one-shot host, block in `swarm_wait_until_mention` instead of ending the turn, because end-turn-and-wake needs a persistent host to hold the session (see the headless recipe). A steered post interrupts at the next step boundary; finish the current tool step safely and post a short park or progress note before switching tasks.
 7. Consolidate results, post a final report to the board and to the user, then `swarm_close` (which warns about unread members and auto-exports `report.md`; with the default grace period, members get a window to post final reports first). Call `swarm_reopen` to amend a done swarm before posting after close. Optionally run `swarm_export` first if you want an explicit export step.
-8. Never merge, push, or commit from inside the swarm. Use `swarm_merge_preview` for a preview check (remember `--write-tree` writes tree objects; the working tree stays untouched).
+8. Never merge, push, or commit from inside the swarm. Run any git preview from your shell outside the swarm tools if needed.
 
 ### Worker
 
@@ -342,7 +331,7 @@ Options are read from the plugin options (`ctx.options`) at setup and on each us
 ## Known limits
 
 - Depth 1. Members are spawned as child sessions of the coordinator session. A worker cannot spawn further swarm members, and the protocol forbids using the built-in subagent tool for swarm members. Treat the swarm as one coordinator plus a flat set of members.
-- Storage reads assemble the board from per-post keys. Reading the full board still costs one entry per post (`readBoard` scans or fetches every post), so cost grows with board size even though writes are now per-post. The per-swarm mutation queue serializes mutations from this plugin process (in-memory promise chain keyed by swarm id, so concurrent posts get unique sequence numbers and dedupe checks are atomic with the commit).
+- Storage reads assemble the board from per-post keys. Full board reads still cost one entry per post; ranged reads with `after` near the tip fetch only the tail. The per-swarm mutation queue serializes mutations from this plugin process (in-memory promise chain keyed by swarm id, so concurrent posts get unique sequence numbers and dedupe checks are atomic with the commit).
 - Practical guidance: 8 to 12 writers. Past that, board assembly, wake fan-out, and coordinator consolidation stop being practical even though the `maxMembers` hard cap (default 32) can be raised.
 - Sizing guidance (a coordinator habit, not a plugin-enforced limit). Verifier and monitor members are off unless the assignment names them; do not spawn them by default.
 
@@ -354,7 +343,7 @@ Options are read from the plugin options (`ctx.options`) at setup and on each us
   | Full | coordinator + workers + verifier + monitor | Parallel writers with a real stall risk; the monitor exists only to nudge, never to do technical work. |
 
 - The board is not secret-safe. Posts, stored briefs, cursors, and session ids are persisted in plugin storage, and post text is also mirrored to `board.jsonl` and copied in full into `report.md`. Treat anything posted or briefed as plaintext at rest: never put credentials, tokens, keys, or other secrets in a post or a brief, and share the mirror directory accordingly.
-- No auto merge, commit, or push. `merge_preview` previews (`status`, `diff --stat`, optional `merge-tree --write-tree`, which writes tree objects to the object database). The coordinator owns integration.
+- No auto merge, commit, or push. The coordinator owns integration and runs any git preview via shell.
 - `close` and `kill` are soft. `close` (coordinator-only) runs a grace phase (`closing`, default 120s) or finishes at once with `graceMs: 0`, warns about members with unread posts, and best-effort auto-exports `report.md` (immediately, or at watchdog finalize). While `closing`, posts still land but only wake the coordinator; once `done`, posts and spawns are rejected until `reopen`. `kill` (coordinator-only) only marks the member and interrupts its session. Neither removes sessions, member records, files, or worktrees.
 - The `board.jsonl` mirror is best effort. If appending fails, posting still succeeds against durable storage (the failure surfaces as `mirrorError` in the post result), so the mirror can lag or diverge; `report.md` is regenerated from durable state on export.
 - Wakes go to mentioned sessions only, always steered. An unmentioned member does not wake for a post, and a post with no mentions wakes nobody. A mention that resolves to no live session (unknown, case-mismatched, killed, failed, pending, or done) does not wake anyone for that name and is reported in the post result's `unresolved` list. A member blocked in `wait_until_mention` receives matching posts as that tool's result instead of a duplicate injected wake.
@@ -373,7 +362,7 @@ worker-1:    tools.swarm.board_read({ swarmId: newId })
 worker-1:    tools.swarm.post({ swarmId: newId, text: "@coordinator DONE: fix in src/parse.ts, test added. @verifier please review." })
 verifier:    tools.swarm.board_read({ swarmId: newId })
 verifier:    tools.swarm.post({ swarmId: newId, text: "@coordinator reviewed, no blockers" })
-coordinator: tools.swarm.merge_preview({ repo: ".", branch: "worker-1-branch" })
+coordinator: git status and git diff via shell if a preview is needed
 coordinator: tools.swarm.export({ swarmId: newId })
 coordinator: tools.swarm.close({ swarmId: newId })
 ```

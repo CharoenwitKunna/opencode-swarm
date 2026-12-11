@@ -55,30 +55,6 @@ function parseDispatchResult(raw: any): DispatchResult {
   return { status: "woken", skipped: 0, coalesced: 0 }
 }
 
-async function dispatchWakeSafe(
-  ctx: any,
-  swarmId: string,
-  target: WakeTarget,
-  opts: { kind: string; text: string; seq?: number },
-): Promise<DispatchResult> {
-  try {
-    const raw = await dispatchWake(ctx, swarmId, target, {
-      swarmId,
-      targetName: target.name,
-      name: target.name,
-      sessionID: target.sessionID,
-      generation: target.generation ?? 0,
-      kind: opts.kind,
-      text: opts.text,
-      seq: opts.seq,
-      target,
-    })
-    return parseDispatchResult(raw)
-  } catch {
-    return { status: "failed", skipped: 0, coalesced: 0 }
-  }
-}
-
 function postWakeText(swarmId: string, post: any, target: WakeTarget): string {
   return formatWakeText(post, target.name, swarmId, target.generation ?? 0)
 }
@@ -458,15 +434,18 @@ export function registerWriteTools(ctx: any, editor: any): void {
         // failure does not unregister the member.
         let briefDelivered = true
         let briefError = ""
-        const briefDispatch = await dispatchWakeSafe(
-          ctx,
-          swarmId,
-          { name, sessionID, generation: finalize.generation },
-          {
+        let briefDispatch: DispatchResult = { status: "failed", skipped: 0, coalesced: 0 }
+        try {
+          const raw = await dispatchWake(ctx, {
+            swarmId,
+            targetName: name,
+            sessionID,
+            generation: finalize.generation,
             kind: "brief",
             text: `${workerBrief(swarmId, name, brief, finalize.roster)} wakeId:${swarmId}/brief/${name}/${finalize.generation}`,
-          },
-        )
+          })
+          briefDispatch = parseDispatchResult(raw)
+        } catch {}
         if (briefDispatch.status === "failed") {
           briefDelivered = false
           briefError = "brief wake dispatch failed"
@@ -530,15 +509,18 @@ export function registerWriteTools(ctx: any, editor: any): void {
         }
         let briefDelivered = true
         let briefError = ""
-        const briefDispatch = await dispatchWakeSafe(
-          ctx,
-          swarmId,
-          { name, sessionID, generation: Number(member.generation || 0) || 0 },
-          {
+        let briefDispatch: DispatchResult = { status: "failed", skipped: 0, coalesced: 0 }
+        try {
+          const raw = await dispatchWake(ctx, {
+            swarmId,
+            targetName: name,
+            sessionID,
+            generation: Number(member.generation || 0) || 0,
             kind: "brief",
             text: `${workerBrief(swarmId, name, String(member.brief || "").slice(0, 20000), rosterOf(state))} wakeId:${swarmId}/brief/${name}/${Number(member.generation || 0) || 0}`,
-          },
-        )
+          })
+          briefDispatch = parseDispatchResult(raw)
+        } catch {}
         if (briefDispatch.status === "failed") {
           briefDelivered = false
           briefError = "brief wake dispatch failed"
@@ -703,6 +685,8 @@ export function registerWriteTools(ctx: any, editor: any): void {
           if (postId) {
             if (!state.postIds || typeof state.postIds !== "object") state.postIds = {}
             state.postIds[postId] = seq
+            const postIdKeys = Object.keys(state.postIds)
+            for (let i = 0; i < postIdKeys.length - 512; i++) delete state.postIds[postIdKeys[i]]
           }
           await writeState(ctx, swarmId, state)
           const resolved = resolveMentions(mentions)
@@ -738,20 +722,37 @@ export function registerWriteTools(ctx: any, editor: any): void {
         let skipped = 0
         let coalesced = 0
         const effectiveWake = !committed.deduped
-        if (effectiveWake) {
-          for (const target of committed.targets) {
-            const outcome = await dispatchWakeSafe(ctx, swarmId, target, {
-              kind: "post",
-              text: postWakeText(swarmId, committed.post, target),
-              seq,
-            })
+        if (effectiveWake && committed.targets.length > 0) {
+          const snapshotState = await readState(ctx, swarmId).catch(() => undefined)
+          const outcomes = await Promise.all(
+            committed.targets.map(async (target): Promise<DispatchResult> => {
+              try {
+                const raw = await dispatchWake(ctx, {
+                  swarmId,
+                  targetName: target.name,
+                  sessionID: target.sessionID,
+                  generation: target.generation ?? 0,
+                  kind: "post",
+                  text: postWakeText(swarmId, committed.post, target),
+                  seq,
+                  post: committed.post,
+                  snapshotState,
+                })
+                return parseDispatchResult(raw)
+              } catch {
+                return { status: "failed", skipped: 0, coalesced: 0 }
+              }
+            }),
+          )
+          committed.targets.forEach((target, i) => {
+            const outcome = outcomes[i]
             if (outcome.skipped > 0) skipped += outcome.skipped
             else if (outcome.status === "skipped") skipped += 1
             if (outcome.coalesced > 0) coalesced += outcome.coalesced
             else if (outcome.status === "coalesced") coalesced += 1
             if (outcome.status === "failed") failed.push(target.name)
             else if (outcome.status !== "skipped" && outcome.status !== "coalesced") woken.push(target.name)
-          }
+          })
         }
         const result: Record<string, any> = {
           seq,
@@ -920,7 +921,16 @@ export function registerWriteTools(ctx: any, editor: any): void {
           const graceSecs = Math.ceil(Number(outcome.graceMs || 0) / 1000)
           const closingText = `Swarm is closing. Post any final report now; grace ends in ${graceSecs}s.`
           for (const target of outcome.targets as WakeTarget[]) {
-            await dispatchWakeSafe(ctx, swarmId, target, { kind: "closing", text: closingText })
+            try {
+              await dispatchWake(ctx, {
+                swarmId,
+                targetName: target.name,
+                sessionID: target.sessionID,
+                generation: target.generation ?? 0,
+                kind: "closing",
+                text: closingText,
+              })
+            } catch {}
           }
           const flipped: any = await withQueue(swarmId, async () => {
             const state = await readState(ctx, swarmId)

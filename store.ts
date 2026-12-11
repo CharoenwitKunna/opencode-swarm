@@ -189,10 +189,31 @@ export async function putPost(ctx: any, id: string, post: any): Promise<any> {
   return post
 }
 
-export async function readBoard(ctx: any, id: string, state?: any): Promise<any[]> {
+export async function readBoard(ctx: any, id: string, state?: any, afterSeq?: number): Promise<any[]> {
   const legacy = await ctx.storage.get(`swarm/${id}/board`)
   if (Array.isArray(legacy) && legacy.length > 0) {
     return sortPosts(legacy as any[])
+  }
+  const after =
+    afterSeq !== undefined && afterSeq !== null && Number.isFinite(Number(afterSeq))
+      ? Math.max(0, Math.floor(Number(afterSeq)))
+      : undefined
+  if (after !== undefined && state && Number.isFinite(Number(state.lastSeq))) {
+    const maxSeq = Math.floor(Number(state.lastSeq))
+    if (after >= maxSeq) return []
+    const ranged: any[] = []
+    for (let seq = after + 1; seq <= maxSeq; seq++) {
+      let value: any
+      try {
+        value = await ctx.storage.get(postKey(id, seq))
+      } catch {
+        value = undefined
+      }
+      if (value && typeof value === "object") {
+        ranged.push({ ...value, seq: Number.isFinite(Number(value.seq)) ? Number(value.seq) : seq })
+      }
+    }
+    return sortPosts(ranged)
   }
   // No legacy board, or an empty legacy board left by init or rename: read
   // per-post keys so new posts are not hidden behind an empty board key.
@@ -227,7 +248,7 @@ export async function readBoard(ctx: any, id: string, state?: any): Promise<any[
     }
   } else if (state && Number.isFinite(Number(state.lastSeq))) {
     const maxSeq = Math.floor(Number(state.lastSeq))
-    for (let seq = 1; seq <= maxSeq; seq++) {
+    for (let seq = (after ?? 0) + 1; seq <= maxSeq; seq++) {
       let value: any
       try {
         value = await ctx.storage.get(postKey(id, seq))
@@ -237,11 +258,9 @@ export async function readBoard(ctx: any, id: string, state?: any): Promise<any[
       pushPost(value, postKey(id, seq))
     }
   }
-  return sortPosts(posts)
-}
-
-export async function writeBoard(ctx: any, id: string, posts: any[]): Promise<void> {
-  await ctx.storage.set(`swarm/${id}/board`, posts)
+  return after === undefined
+    ? sortPosts(posts)
+    : sortPosts(posts.filter((p: any) => Number.isFinite(Number(p?.seq)) && Number(p.seq) > after))
 }
 
 export async function migrateLegacyBoard(ctx: any, id: string, state?: any): Promise<any[]> {
@@ -345,9 +364,14 @@ export async function copySwarmPosts(ctx: any, oldId: string, newId: string): Pr
   return copied
 }
 
+const ensuredMirrorDirs = new Set<string>()
+
 export async function mirrorPost(ctx: any, id: string, post: any): Promise<void> {
   const dir = swarmDir(ctx, id)
-  await fs.mkdir(dir, { recursive: true })
+  if (!ensuredMirrorDirs.has(dir)) {
+    await fs.mkdir(dir, { recursive: true })
+    ensuredMirrorDirs.add(dir)
+  }
   await fs.appendFile(join(dir, "board.jsonl"), JSON.stringify(post) + "\n", "utf8")
 }
 

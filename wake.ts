@@ -1,7 +1,7 @@
 /**
  * Wake delivery for opencode-swarm: mention parsing, member resolution
- * re-exports, full-text post wake formatting, hardened dispatch with
- * coalescing and a pending-wake outbox, and legacy wake wrappers.
+ * re-exports, full-text post wake formatting, and hardened dispatch with
+ * coalescing and a pending-wake outbox.
  */
 
 import { memberBySession, readBoard, readState, withQueue, writeState } from "./store.ts"
@@ -42,8 +42,10 @@ export interface DispatchWakeOptions {
   attempts?: number
   /** Internal: set false when the caller (watchdog retry) owns the outbox entry. */
   enqueueOnFailure?: boolean
-  /** Internal routing override used by the legacy wrappers: role|synthetic-first|prompt. */
+  /** Internal routing override: role|synthetic-first|prompt. */
   route?: string
+  /** Optional fresh state snapshot for liveness/generation/coalesce checks; falls back to a fresh read. */
+  snapshotState?: any
 }
 
 export interface DispatchWakeResult {
@@ -373,10 +375,14 @@ export async function dispatchWake(
   let state: any = undefined
 
   if (swarmId) {
-    try {
-      state = await readState(ctx, swarmId)
-    } catch {
-      return staleResult()
+    if (opts.snapshotState && typeof opts.snapshotState === "object") {
+      state = opts.snapshotState
+    } else {
+      try {
+        state = await readState(ctx, swarmId)
+      } catch {
+        return staleResult()
+      }
     }
     if (!state || typeof state !== "object") return staleResult()
 
@@ -444,7 +450,7 @@ export async function dispatchWake(
     const loadBoardPost = async (): Promise<any> => {
       if (boardPost) return boardPost
       try {
-        const board = await readBoard(ctx, swarmId)
+        const board = await readBoard(ctx, swarmId, state, seq - 1)
         boardPost = (board || []).find((p: any) => Number(p?.seq) === seq)
       } catch {}
       return boardPost
@@ -518,81 +524,4 @@ export async function dispatchWake(
     await recordLastWake(ctx, swarmId, sessionID, seq, wakeId).catch(() => {})
   }
   return { delivered: true, status: "woken", wakeId }
-}
-
-// Legacy wrappers kept for existing callers. They have no swarmId, so they
-// send directly (still under the 10s timeout) and throw on failure, exactly
-// as the pre-dispatchWake helpers did. Callers that know the swarm should
-// prefer dispatchWake and check result.delivered instead of try/catch.
-export async function wake(ctx: any, sessionID: string, text: string): Promise<void> {
-  const result = await dispatchWake(ctx, {
-    sessionID,
-    text,
-    kind: "brief",
-    route: "synthetic-first",
-  } as DispatchWakeOptions)
-  if (!result.delivered) throw new Error(result.error || "wake failed")
-}
-
-export async function wakeMember(ctx: any, sessionID: string, text: string): Promise<void> {
-  const result = await dispatchWake(ctx, {
-    sessionID,
-    text,
-    kind: "brief",
-    route: "prompt",
-  } as DispatchWakeOptions)
-  if (!result.delivered) throw new Error(result.error || "wake failed")
-}
-
-export async function wakeRouted(
-  ctx: any,
-  sessionID: string,
-  text: string,
-  isCoordinator: boolean,
-): Promise<void> {
-  const result = await dispatchWake(ctx, {
-    sessionID,
-    text,
-    kind: "brief",
-    route: isCoordinator ? "synthetic-first" : "prompt",
-  } as DispatchWakeOptions)
-  if (!result.delivered) throw new Error(result.error || "wake failed")
-}
-
-export async function wakePostTargets(
-  ctx: any,
-  swarmId: string,
-  targets: Array<{ name: string; sessionID: string; generation: number }>,
-  seq: number,
-  from: string,
-  post?: any,
-): Promise<{ woken: string[]; failed: string[] }> {
-  const woken: string[] = []
-  const failed: string[] = []
-  let resolvedPost = post
-  if (!resolvedPost) {
-    try {
-      const board = await readBoard(ctx, swarmId)
-      resolvedPost = (board || []).find((p: any) => Number(p?.seq) === Number(seq))
-    } catch {}
-  }
-  for (const target of targets || []) {
-    const wakeText = resolvedPost
-      ? formatWakeText(resolvedPost, target.name, swarmId, target.generation)
-      : `Swarm board: Post #${seq} from @${from} mentions you. ` +
-        `Read new posts with swarm_board_read. ` +
-        `wakeId:${swarmId}/${seq}/${target.name}/${target.generation ?? 0}`
-    const result = await dispatchWake(ctx, {
-      swarmId,
-      targetName: target.name,
-      sessionID: target.sessionID,
-      generation: target.generation,
-      seq,
-      kind: "post",
-      text: wakeText,
-    })
-    if (result.delivered) woken.push(target.name)
-    else failed.push(target.name)
-  }
-  return { woken, failed }
 }
