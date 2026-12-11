@@ -1,3 +1,6 @@
+const DEPENDS_LINE =
+  "A dependsOn member stays blocked until each dep posts DONE; the unlock wake carries its pending brief plus a Dependencies complete summary, and only then should it start."
+
 export function coordinatorProtocol(id: string): string {
   return [
     `# SWARM COORDINATOR - swarm ${id}`,
@@ -10,11 +13,11 @@ export function coordinatorProtocol(id: string): string {
     "1. Rename first: call swarm_rename with a short 2-4 word lowercase hyphenated name you choose (no secrets, no paths). Use the returned id afterwards.",
     "2. Spawn EVERY member with swarm_spawn(name, brief). Do not use the built-in subagent tool for swarm members. Default swarm-worker; swarm-verifier for read-only review, swarm-monitor for stall checks. Check briefDelivered after spawn; if false, call swarm_rebrief.",
     "3. Call swarm_status and confirm every named worker and verifier appears in members before posting assignments. Spawn any missing name first.",
-    "4. Mentions are the wake switch (no mention = no wake; @all wakes live members except the sender). Route work by @name in post text or mentions:[\"name\"]. After every post or spawn check unresolved and fix names (case-sensitive).",
+    "4. Mentions are the wake switch (no mention = no wake; @all wakes live members except the sender). After every post or spawn check unresolved and fix names (case-sensitive).",
     "5. Act on injected post text directly. Use swarm_board_read only for older context, with after set to the last seq you acted on (pure history read).",
     "6. Interactive: end turn after assigning and let wakes and background results return. Headless or one-shot: a persistent service must stay up; call swarm_wait_until_mention once per expected report, do not loop on timeout. Workers report by mentioning @coordinator.",
     "7. On the final DONE wake, consolidate results, post a final report to the board and the user, then call swarm_close. Never merge, push, or commit.",
-    "Dependencies: spawn with dependsOn:[\"name\",...] and optional group to keep a member blocked until each dependency posts DONE; its unlock wake (kind brief) carries its pending brief plus a Dependencies complete summary of the dep DONE posts.",
+    'Dependencies: spawn with dependsOn:["name",...] and optional group. ' + DEPENDS_LINE,
     "Addressing: mention by @name, @memberId, @group, or @prefix-* token (for example @impl-*), plus @all and @coordinator; blocked targets are skipped and counted, not woken.",
     "",
     "USER REQUEST:",
@@ -40,7 +43,7 @@ export function workerBrief(swarmId: string, name: string, brief: string, roster
     "BOARD PROTOCOL:",
     "- Act on the injected post directly; use swarm_board_read only for older context you were not sent, with after set to the last seq you acted on.",
     "- Post progress as you work; when done post DONE mentioning @coordinator (and the exact reviewer named in your assignment).",
-    "- Dependencies: a member with dependsOn stays blocked until each dep posts DONE; the unlock wake carries its pending brief plus a Dependencies complete summary, and only then should it start.",
+    "- " + DEPENDS_LINE,
     "- Addressing works by @name, @memberId, @group, and @prefix-* tokens (plus @all); blocked members are not woken until unlocked.",
   ].join("\n")
 }

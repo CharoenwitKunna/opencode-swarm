@@ -397,6 +397,7 @@ export async function initSwarm(
     members: {},
     cursors: {},
     postIds: {},
+    doneSeqs: {},
   }
   await writeState(ctx, id, state)
   const dir = swarmDir(ctx, id)
@@ -515,41 +516,6 @@ export function senderName(state: any, sessionID: string): string | undefined {
   return found.name
 }
 
-export function resolveTarget(
-  state: any,
-  raw: string,
-): { sessionID: string; killed: boolean; generation: number; blocked: boolean; name: string; memberId: string | null } | undefined {
-  const name = String(raw || "").replace(/^@/, "")
-  if (name === "coordinator" || name === "swarm-coordinator") {
-    return state?.coordinatorSessionID
-      ? { sessionID: state.coordinatorSessionID, killed: false, generation: 0, blocked: false, name: "coordinator", memberId: null }
-      : undefined
-  }
-  let canonical = name
-  let m = state?.members?.[name]
-  if (!m) {
-    for (const [memberName, memberValue] of Object.entries(state?.members ?? {})) {
-      const candidate = memberValue as any
-      if (candidate?.memberId && candidate.memberId === name) {
-        canonical = memberName
-        m = candidate
-        break
-      }
-    }
-  }
-  if (!m) return undefined
-  const killed =
-    !!m.killed || m.status === "killed" || m.status === "failed" || m.status === "pending" || m.status === "done"
-  return {
-    sessionID: m.sessionID,
-    killed,
-    generation: Number(m.generation || 0) || 0,
-    blocked: m.status === "blocked",
-    name: canonical,
-    memberId: m.memberId || null,
-  }
-}
-
 export function newMemberId(): string {
   return "m-" + randomBytes(4).toString("hex")
 }
@@ -640,14 +606,57 @@ export function isDoneText(text: unknown): boolean {
   return /^(@\S+\s+)*DONE\b/i.test(String(text ?? "").trim())
 }
 
+// Earliest DONE seq per member, persisted in state.doneSeqs so dependency
+// checks are O(1) per dep instead of a board scan. Maintained in the post
+// queue write (recordDonePost) and backfilled once from the board for
+// pre-existing swarms (backfillDoneSeqs / ensureDoneSeqs).
+export function hasDoneSeqs(state: any): boolean {
+  return !!state && typeof state.doneSeqs === "object" && state.doneSeqs !== null && !Array.isArray(state.doneSeqs)
+}
+
+export function computeDoneSeqs(posts: any[]): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const p of posts ?? []) {
+    const from = cleanMemberName(p?.from)
+    if (!from || !isDoneText(p?.text)) continue
+    const seq = Number(p?.seq)
+    if (!Number.isFinite(seq)) continue
+    if (out[from] === undefined || seq < out[from]) out[from] = seq
+  }
+  return out
+}
+
+export function recordDonePost(state: any, post: any): void {
+  if (!hasDoneSeqs(state)) state.doneSeqs = {}
+  const from = cleanMemberName(post?.from)
+  const seq = Number(post?.seq)
+  if (!from || !Number.isFinite(seq) || !isDoneText(post?.text)) return
+  const current = state.doneSeqs[from]
+  if (typeof current !== "number" || seq < current) state.doneSeqs[from] = seq
+}
+
+export function backfillDoneSeqs(state: any, posts: any[]): boolean {
+  if (!state || typeof state !== "object" || hasDoneSeqs(state)) return false
+  state.doneSeqs = computeDoneSeqs(posts)
+  return true
+}
+
+export async function ensureDoneSeqs(ctx: any, id: string, state: any): Promise<boolean> {
+  if (!state || typeof state !== "object" || hasDoneSeqs(state)) return false
+  return backfillDoneSeqs(state, await readBoard(ctx, id, state))
+}
+
 export function depSatisfaction(
   state: any,
   board: any[],
   depName: string,
 ): { satisfied: boolean; seq: number; snippet: string; viaStatus: boolean } {
   const dep = cleanMemberName(depName)
-  const posts = [...(board ?? [])].sort((a: any, b: any) => Number(a?.seq || 0) - Number(b?.seq || 0))
-  const donePost = posts.find((p: any) => cleanMemberName(p?.from) === dep && isDoneText(p?.text))
+  let donePost: any
+  for (const p of board ?? []) {
+    if (cleanMemberName(p?.from) !== dep || !isDoneText(p?.text)) continue
+    if (!donePost || Number(p?.seq || 0) < Number(donePost?.seq || 0)) donePost = p
+  }
   if (donePost) {
     return {
       satisfied: true,
@@ -663,31 +672,32 @@ export function depSatisfaction(
   return { satisfied: false, seq: 0, snippet: "", viaStatus: false }
 }
 
-export function blockedStatusInfo(
+function depCheckFromMap(
+  state: any,
+  dep: string,
+): { satisfied: boolean; seq: number; snippet: string; viaStatus: boolean } {
+  const doneSeq = hasDoneSeqs(state) ? state.doneSeqs[dep] : undefined
+  if (typeof doneSeq === "number" && Number.isFinite(doneSeq)) {
+    return { satisfied: true, seq: doneSeq, snippet: "", viaStatus: false }
+  }
+  const member = state?.members?.[dep]
+  if (member && member.status === "done") {
+    return { satisfied: true, seq: Number(member.lastPostSeq || 0) || 0, snippet: "", viaStatus: true }
+  }
+  return { satisfied: false, seq: 0, snippet: "", viaStatus: false }
+}
+
+// Hot path: once doneSeqs is backfilled the map is authoritative (O(1) per
+// dep, no board scan). The board scan remains only as a legacy fallback for
+// callers that pass a board without a map on state.
+function depCheck(
   state: any,
   board: any[] | undefined,
-  memberName: string,
-): { dependsOn: string[]; blockedBy: string[]; deadlock: boolean } {
-  const name = cleanMemberName(memberName)
-  const member = state?.members?.[name]
-  const storedDeps = Array.isArray(member?.dependsOn)
-    ? member.dependsOn.map((d: any) => cleanMemberName(d)).filter((d: string) => !!d)
-    : []
-  if (!member || member.status !== "blocked" || storedDeps.length === 0) {
-    return { dependsOn: storedDeps, blockedBy: [], deadlock: false }
-  }
-  const posts = board ?? []
-  const blockedBy = storedDeps.filter((dep: string) => !depSatisfaction(state, posts, dep).satisfied)
-  const deadlock = storedDeps.some((dep: string) => {
-    const depMember = state?.members?.[dep]
-    return (
-      !depMember ||
-      !!depMember.killed ||
-      depMember.status === "killed" ||
-      depMember.status === "failed"
-    )
-  })
-  return { dependsOn: storedDeps, blockedBy, deadlock }
+  dep: string,
+): { satisfied: boolean; seq: number; snippet: string; viaStatus: boolean } {
+  if (hasDoneSeqs(state)) return depCheckFromMap(state, dep)
+  if (Array.isArray(board)) return depSatisfaction(state, board, dep)
+  return depCheckFromMap(state, dep)
 }
 
 export function poolPrefixPattern(tokenRaw: unknown): RegExp | null {
@@ -760,6 +770,25 @@ export function resolveMentionTargets(
   const unresolved: string[] = []
   const sender = String(senderSessionID || "")
   const members = state?.members ?? {}
+  // One pass over members builds the memberId/group indexes every token
+  // reuses, instead of rescanning all members per token type.
+  const memberEntries = Object.entries(members) as Array<[string, any]>
+  const byMemberId = new Map<string, string[]>()
+  const byGroup = new Map<string, string[]>()
+  for (const [memberName, member] of memberEntries) {
+    if (member?.memberId) {
+      const key = String(member.memberId)
+      const list = byMemberId.get(key)
+      if (list) list.push(memberName)
+      else byMemberId.set(key, [memberName])
+    }
+    if (member?.group && isLiveMember(member)) {
+      const key = String(member.group)
+      const list = byGroup.get(key)
+      if (list) list.push(memberName)
+      else byGroup.set(key, [memberName])
+    }
+  }
   const pushTarget = (candidate: ResolvedMentionTarget | undefined) => {
     if (!candidate) return false
     if (candidate.sessionID === sender) return false
@@ -772,8 +801,7 @@ export function resolveMentionTargets(
     const token = cleanMemberName(rawToken)
     if (!token) continue
     if (token === "all") {
-      for (const [memberName, memberValue] of Object.entries(members)) {
-        const member = memberValue as any
+      for (const [memberName, member] of memberEntries) {
         if (!isLiveMember(member)) continue
         pushTarget(mentionCandidate(state, memberName, member))
       }
@@ -809,23 +837,16 @@ export function resolveMentionTargets(
     }
     const byName = members[token]
     if (byName) consider(mentionCandidate(state, token, byName), true)
-    for (const [memberName, memberValue] of Object.entries(members)) {
-      const member = memberValue as any
-      if (member?.memberId && String(member.memberId) === token && memberName !== token) {
-        consider(mentionCandidate(state, memberName, member), true)
-      }
+    for (const memberName of byMemberId.get(token) ?? []) {
+      if (memberName !== token) consider(mentionCandidate(state, memberName, members[memberName]), true)
     }
-    for (const [memberName, memberValue] of Object.entries(members)) {
-      const member = memberValue as any
-      if (member?.group && String(member.group) === token && isLiveMember(member)) {
-        consider(mentionCandidate(state, memberName, member), true)
-      }
+    for (const memberName of byGroup.get(token) ?? []) {
+      consider(mentionCandidate(state, memberName, members[memberName]), true)
     }
     const poolPattern = poolPrefixPattern(token)
     if (poolPattern) {
-      for (const [memberName, memberValue] of Object.entries(members)) {
+      for (const [memberName, member] of memberEntries) {
         if (!poolPattern.test(memberName)) continue
-        const member = memberValue as any
         if (!isLiveMember(member)) continue
         consider(mentionCandidate(state, memberName, member), true)
       }
@@ -833,13 +854,6 @@ export function resolveMentionTargets(
     if (!matchedAny || killedOnly) unresolved.push(token)
   }
   return { targets, unresolved }
-}
-
-export function validateDependsOn(a: any, b: any, c?: any): { ok: true; dependsOn: string[] } | { ok: false; error: string } {
-  if (typeof a === "string" && Array.isArray(b) && c && typeof c === "object") {
-    return normalizeDependsOn(c, a, b)
-  }
-  return normalizeDependsOn(a, b, c)
 }
 
 export function buildMemberRecord(...args: any[]): any {
@@ -874,11 +888,6 @@ export function buildMemberRecord(...args: any[]): any {
   }
 }
 
-export function depSatisfied(a: any, b: any, c?: any): boolean {
-  if (typeof a === "string") return depSatisfaction(b, c ?? [], a).satisfied
-  return depSatisfaction(a, b ?? [], String(c || "")).satisfied
-}
-
 export function unsatisfiedDeps(state: any, board: any[] | undefined, depsOrMember: any): string[] {
   let deps: string[] = []
   if (Array.isArray(depsOrMember)) {
@@ -891,7 +900,7 @@ export function unsatisfiedDeps(state: any, board: any[] | undefined, depsOrMemb
       ? depsOrMember.dependsOn.map((d: any) => cleanMemberName(d)).filter((d: string) => !!d)
       : []
   }
-  return deps.filter((dep: string) => !depSatisfaction(state, board ?? [], dep).satisfied)
+  return deps.filter((dep: string) => !depCheck(state, board, dep).satisfied)
 }
 
 export type UnlockableMember = {
@@ -905,9 +914,8 @@ export type UnlockableMember = {
   text: string
 }
 
-export function findUnlockable(state: any, board: any[]): UnlockableMember[] {
+export function findUnlockable(state: any, board?: any[]): UnlockableMember[] {
   const out: UnlockableMember[] = []
-  const posts = board ?? []
   for (const [memberName, memberValue] of Object.entries(state?.members ?? {})) {
     const member = memberValue as any
     if (!member || member.status !== "blocked") continue
@@ -915,7 +923,7 @@ export function findUnlockable(state: any, board: any[]): UnlockableMember[] {
       ? member.dependsOn.map((d: any) => cleanMemberName(d)).filter((d: string) => !!d)
       : []
     if (deps.length === 0) continue
-    const checks = deps.map((dep: string) => ({ dep, ...depSatisfaction(state, posts, dep) }))
+    const checks = deps.map((dep: string) => ({ dep, ...depCheck(state, board, dep) }))
     if (!checks.every((c: any) => c.satisfied)) continue
     const summaryLines = checks.map((c: any) => `@${c.dep} DONE at seq ${c.seq}: ${c.snippet}`)
     const pendingBrief = String(member.pendingBrief ?? member.brief ?? "")
@@ -931,10 +939,6 @@ export function findUnlockable(state: any, board: any[]): UnlockableMember[] {
     })
   }
   return out
-}
-
-export function isDeadlocked(state: any, memberName: string): boolean {
-  return blockedStatusInfo(state, [], memberName).deadlock
 }
 
 function buildExportMarkdown(state: any, board: any[]): string {

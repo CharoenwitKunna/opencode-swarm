@@ -3,7 +3,7 @@
  * and export registrations.
  */
 
-import { boardMax, boardMaxOf, config, cursorOf, derivedMemberState, effectiveStartSeq, exportSnapshot, lastWakeSeqOf, projectHash, readBoard, readState, redactSessionID, scanAll, senderName, swarmDir, timeMsOf, unsatisfiedDeps, withQueue, writeState } from "./store.ts"
+import { backfillDoneSeqs, boardMax, boardMaxOf, config, cursorOf, derivedMemberState, effectiveStartSeq, exportSnapshot, hasDoneSeqs, lastWakeSeqOf, projectHash, readBoard, readState, redactSessionID, scanAll, senderName, swarmDir, timeMsOf, unsatisfiedDeps, withQueue, writeState } from "./store.ts"
 import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, TOOL_OPTIONS } from "./tools-shared.ts"
 import { registerActiveWaiter, unregisterActiveWaiter } from "./wake.ts"
 
@@ -289,14 +289,35 @@ export function registerReadTools(ctx: any, editor: any): void {
       }
       try {
         const caller = String(context?.sessionID || "")
+        const swarmId = String(input.swarmId || "")
         const state = await readState(ctx, input.swarmId)
         if (!senderName(state, caller)) {
           return errResult(
             "unauthorized",
-            `swarm.status error: ${redactSessionID(caller)} is not the coordinator or a live member of ${String(input.swarmId || "")}.`,
+            `swarm.status error: ${redactSessionID(caller)} is not the coordinator or a live member of ${swarmId}.`,
           )
         }
-        const board = await readBoard(ctx, String(input.swarmId || ""), state)
+        // Legacy swarms without doneSeqs: backfill once inside the queue
+        // and persist; steady-state status needs no board read at all.
+        if (!hasDoneSeqs(state)) {
+          await withQueue(swarmId, async () => {
+            const fresh = await readState(ctx, swarmId).catch(() => undefined)
+            if (!fresh) return
+            if (hasDoneSeqs(fresh)) {
+              state.doneSeqs = fresh.doneSeqs
+              return
+            }
+            const posts = await readBoard(ctx, swarmId, fresh).catch(() => undefined)
+            if (posts) {
+              backfillDoneSeqs(fresh, posts)
+              await writeState(ctx, swarmId, fresh)
+              state.doneSeqs = fresh.doneSeqs
+            }
+          }).catch(() => {})
+        }
+        // Backfill failed (storage error): fall back to a board scan for
+        // this call only; unsatisfiedDeps ignores it once doneSeqs exists.
+        const legacyBoard = hasDoneSeqs(state) ? undefined : await readBoard(ctx, swarmId, state).catch(() => undefined)
         const boardMaxValue = boardMax(state)
         const lastSeq = boardMaxValue
         const stallMs = config(ctx).stallMs
@@ -312,7 +333,7 @@ export function registerReadTools(ctx: any, editor: any): void {
             ? memberObj.dependsOn.map((d: any) => String(d).trim().replace(/^@/, "")).filter(Boolean)
             : []
           const depBlocked = storedStatus === "blocked"
-          const blockedBy: string[] = unsatisfiedDeps(state, board, memberName)
+          const blockedBy: string[] = unsatisfiedDeps(state, legacyBoard, memberName)
           const deadlock =
             depBlocked &&
             dependsOn.some((dep: string) => {

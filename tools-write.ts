@@ -6,7 +6,7 @@
 import { promises as fs } from "node:fs"
 import { join } from "node:path"
 import { workerBrief } from "./protocol.ts"
-import { boardMaxOf, buildMemberRecord, config, copySwarmPosts, cursorOf, exportSnapshot, findUnlockable, initSwarm, isLiveMember, memberBySession, migrateLegacyBoard, mirrorPost, newId, newMemberIdForState, putPost, readBoard, readState, redactSessionID, resolveMentionTargets, senderName, splitModel, storageRemove, swarmDir, truncateTitle, unsatisfiedDeps, validateDependsOn, withQueue, writeState } from "./store.ts"
+import { backfillDoneSeqs, boardMaxOf, buildMemberRecord, config, copySwarmPosts, cursorOf, ensureDoneSeqs, exportSnapshot, findUnlockable, initSwarm, isLiveMember, memberBySession, migrateLegacyBoard, mirrorPost, newId, newMemberIdForState, normalizeDependsOn, putPost, readBoard, readState, recordDonePost, redactSessionID, resolveMentionTargets, senderName, splitModel, storageRemove, swarmDir, truncateTitle, unsatisfiedDeps, withQueue, writeState } from "./store.ts"
 import { dispatchWake, formatWakeText, parseMentions } from "./wake.ts"
 import { assertPermission, errFrom, errResult, errorCodeFor, msg, okResult, TOOL_OPTIONS } from "./tools-shared.ts"
 
@@ -269,7 +269,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
               error: `swarm.spawn error: maxMembers limit (${maxMembers}) reached for ${swarmId}; cannot spawn ${name}.`,
             }
           }
-          const validation: any = validateDependsOn(state.members ?? {}, name, input.dependsOn)
+          const validation: any = normalizeDependsOn(state.members ?? {}, name, input.dependsOn)
           const depError: string | null =
             typeof validation === "string"
               ? validation
@@ -467,8 +467,8 @@ export function registerWriteTools(ctx: any, editor: any): void {
           let blocked = false
           let unsatisfied: string[] = []
           if (member.dependsOn.length > 0) {
-            const boardNow = await readBoard(ctx, swarmId, state)
-            unsatisfied = unsatisfiedDeps(state, boardNow, name) || []
+            await ensureDoneSeqs(ctx, swarmId, state)
+            unsatisfied = unsatisfiedDeps(state, undefined, name) || []
             blocked = unsatisfied.length > 0
           }
           member.status = blocked ? "blocked" : "running"
@@ -695,48 +695,27 @@ export function registerWriteTools(ctx: any, editor: any): void {
           const mentions = parseMentions(text, input.mentions)
           await migrateLegacyIfPresent(ctx, swarmId, state)
           const board = await readBoard(ctx, swarmId, state)
+          // Single store call resolves all tokens (union, deduped by
+          // session; sender-only matches stay resolved, not unresolved).
           const resolveMentions = (list: string[]) => {
+            const resolved: any = resolveMentionTargets(state, sender, list)
             const targets: WakeTarget[] = []
-            const seenSessions = new Set<string>()
-            const unresolved: string[] = []
             let skippedBlocked = 0
-            for (const raw of list) {
-              const mentionName = String(raw || "").replace(/^@/, "").trim()
-              if (!mentionName) continue
-              // Per-token call; store returns {targets, unresolved} for
-              // (state, senderSessionID, mentions). An empty expansion that
-              // the store did not flag (sender-only match) stays resolved.
-              const resolvedToken: any = resolveMentionTargets(state, sender, [mentionName])
-              const expanded: any[] = Array.isArray(resolvedToken)
-                ? resolvedToken
-                : Array.isArray(resolvedToken?.targets)
-                  ? resolvedToken.targets
-                  : []
-              const tokenUnresolved = Array.isArray(resolvedToken)
-                ? expanded.length === 0
-                : Array.isArray(resolvedToken?.unresolved)
-                  ? resolvedToken.unresolved.map((t: any) => String(t).replace(/^@/, "")).includes(mentionName)
-                  : expanded.length === 0
-              if (tokenUnresolved) {
-                unresolved.push(mentionName)
-                continue
+            for (const target of resolved.targets ?? []) {
+              const sid = String(target?.sessionID || "")
+              if (!sid || sid === sender) continue
+              const entry: WakeTarget = {
+                name: String(target.name || ""),
+                sessionID: sid,
+                generation: Number(target.generation || 0) || 0,
+                memberId: target.memberId ?? null,
+                blocked: !!target.blocked,
+                group: target.group ?? null,
               }
-              for (const target of expanded) {
-                const sid = String(target?.sessionID || "")
-                if (!sid || sid === sender || seenSessions.has(sid)) continue
-                seenSessions.add(sid)
-                const entry: WakeTarget = {
-                  name: String(target.name || mentionName),
-                  sessionID: sid,
-                  generation: Number(target.generation || 0) || 0,
-                  memberId: target.memberId ?? null,
-                  blocked: !!target.blocked,
-                  group: target.group ?? null,
-                }
-                if (entry.blocked) skippedBlocked += 1
-                else targets.push(entry)
-              }
+              if (entry.blocked) skippedBlocked += 1
+              else targets.push(entry)
             }
+            const unresolved = (resolved.unresolved ?? []).map((t: any) => String(t).replace(/^@/, ""))
             return { targets, unresolved, skippedBlocked }
           }
           if (postId) {
@@ -786,11 +765,13 @@ export function registerWriteTools(ctx: any, editor: any): void {
               }
             }
           }
+          backfillDoneSeqs(state, board)
           const seq = Math.max(Number(state.lastSeq || 0), boardMaxOf(board)) + 1
           const ts = Date.now()
           const post: Record<string, any> = { seq, ts, from, text, mentions }
           if (postId) post.postId = postId
           await putPost(ctx, swarmId, post)
+          recordDonePost(state, post)
           state.lastSeq = seq
           state.lastPostAt = ts
           cursorOf(state, sender, seq)
@@ -811,7 +792,6 @@ export function registerWriteTools(ctx: any, editor: any): void {
           const targets = closing
             ? resolved.targets.filter((t) => !!coordinatorSessionID && t.sessionID === coordinatorSessionID)
             : resolved.targets
-          const boardWithPost = [...board, post]
           const unlocks: Array<{
             name: string
             sessionID: string
@@ -820,7 +800,7 @@ export function registerWriteTools(ctx: any, editor: any): void {
             pendingBrief: string
             summaryLines: string[]
           }> = []
-          for (const unlockable of findUnlockable(state, boardWithPost) as any[]) {
+          for (const unlockable of findUnlockable(state) as any[]) {
             const unlockName = String(unlockable?.name || "")
             const unlockMember = unlockName ? state.members?.[unlockName] : undefined
             if (!unlockMember || unlockMember.status !== "blocked") continue
